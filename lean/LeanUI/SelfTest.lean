@@ -1014,6 +1014,22 @@ def wave11WebViewRecoveryWindowStopsSelfTest : IO Unit := do
       palPgDn.selectedIdx == 24 && palPgUp.selectedIdx == 6 &&
       palClicked.effectiveCursor == 4 && !palClicked.selectedAll do
     throw (IO.userError s!"Wave 11 W11-2/3 stops or paging failed: scrolled={irClicked.cursor} rtl={irRtlWin.cursor} dn={palPgDn.selectedIdx} up={palPgUp.selectedIdx} cur={palClicked.effectiveCursor}")
+  -- Kit ScrollPhysics flick inertia, fast-coast tap-to-brake & OverlayScrollbarState fade/gutter expansion
+  let sp0 : Kit.AppShell.ScrollPhysics := { limitPx := 2000 }
+  let sp1 := sp0.applyScrollDelta (pxToSub 40) 100 true
+  let spLift := sp1.onScrollStop true 108
+  let (spCoast1, subMoved) := spLift.stepCoastSub 116
+  let (spBraked, tapConsumed) := ({ spCoast1 with velPxPerMs := 1.2, coasting := true }).onPointerButtonDown true
+  let (_, relConsumed) := spBraked.onPointerButtonUp true
+  let ovBounds : Rect := ⟨pxToSub 220, pxToSub 35, pxToSub 1060, pxToSub 765⟩
+  let ov0 := ({} : Kit.AppShell.OverlayScrollbarState).onScrollMoved true 1000
+  let ovGutter := ov0.onPointerMoveInBounds ovBounds (pxToSub 1272) (pxToSub 200)
+  let ovPrims := Kit.AppShell.overlayScrollbarPrims 120 true ovBounds (pxToSub 3000) (pxToSub 400) ovGutter 1200
+  unless spLift.coasting && subMoved && tapConsumed && relConsumed && !spBraked.coasting &&
+      ov0.opacity true 1200 == 255 && ov0.opacity true 1820 < 255 && ov0.opacity true 1820 > 0 &&
+      ov0.opacity true 2000 == 0 && !ov0.needsAnimationTick true 2000 &&
+      ovGutter.thumbWidthPx == 8 && ovPrims.size == 2 do
+    throw (IO.userError "Kit ScrollPhysics / OverlayScrollbarState checks failed")
   IO.println "lean-ui self-test: Wave 11 WebView crash recovery/autoscroll, shared ImeCaret, windowed O(N) shaped stops, CommandPalette paging & auto-hide scrollbar"
 
 end LeanUI.SelfTest

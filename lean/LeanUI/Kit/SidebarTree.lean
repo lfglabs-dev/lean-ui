@@ -1007,11 +1007,42 @@ def buildKitSidebarRow (theme : LeanUI.Theme) (innerW : SubPx) (row : SidebarRow
         ([leadNode, titleOrRenameNode] ++ badgeNodes ++ trailNodes)
         (some row.widgetId)
 
+/-- Vertical logical-pixel slot occupied by a non-footer `SidebarRow` inside `rosterInner`
+(`20px` + `6px` top + `2px` bottom margin = `28px` for `.sectionHeader`; `30px` for body rows). -/
+@[inline] def sidebarBodyRowSlotPx (row : SidebarRow) : Nat :=
+  if row.kind == .sectionHeader then 28 else 30
+
+/-- Viewport-gated spinner predicate (`Orb` `#2892`): returns `true` iff at least one footer row has
+`isRunning == true` OR at least one running body row intersects the visible roster viewport
+`[scrollPx, scrollPx + rosterH]`, avoiding `12 fps` spinner wakeups when all running rows are scrolled
+offscreen or zero rows are running. -/
+def hasVisibleRunningSidebarRow (rows : Array SidebarRow) (viewportHeightPx : Nat)
+    (scrollSub : SubPx) : Bool :=
+  let (footerRows, bodyRows) := rows.toList.partition (·.kind == .footer)
+  if footerRows.any (·.isRunning) then true
+  else
+    let footerH : Nat := if footerRows.isEmpty then 0 else footerRows.length * 34 + 10
+    let rosterH : Nat := viewportHeightPx - min viewportHeightPx (35 + footerH)
+    if rosterH == 0 then false
+    else
+      let scrollPx : Nat := scrollSub / subPerPx
+      let viewEnd : Nat := scrollPx + rosterH
+      let rec go (rem : List SidebarRow) (curY : Nat) : Bool :=
+        match rem with
+        | [] => false
+        | r :: rs =>
+          let slotH := sidebarBodyRowSlotPx r
+          let endY := curY + slotH
+          if r.isRunning && endY > scrollPx && curY < viewEnd then true
+          else go rs (endY + 1)
+      go bodyRows 4
+
 /-- Build the complete frosted `SidebarTree` pane (`sidebarWidthPx × viewportHeightPx`). -/
 def buildKitSidebar (theme : LeanUI.Theme) (sidebarWidthPx viewportHeightPx : Nat)
     (topbar : SidebarTopbarConfig) (rows : Array SidebarRow) (sel : SelectionState String)
     (scrollYPx : Nat := 0) (hoveredHitId : Option Nat := none)
-    (inlineRename : Option InlineRenameState := none) (spinnerPhase : Nat := 0) : WidgetNode :=
+    (inlineRename : Option InlineRenameState := none) (spinnerPhase : Nat := 0)
+    (scrollYSub : Option SubPx := none) : WidgetNode :=
   let pal := theme.palette
   let sbWSub := pxToSub sidebarWidthPx
   let innerW := if sbWSub > pxToSub 12 then sbWSub - pxToSub 12 else sbWSub
@@ -1032,11 +1063,12 @@ def buildKitSidebar (theme : LeanUI.Theme) (sidebarWidthPx viewportHeightPx : Na
         minWidth := sbWSub, maxWidth := sbWSub }
       bodyWidgets
 
+  let effOffsetSub : SubPx := scrollYSub.getD (pxToSub scrollYPx)
   let rosterScroll : WidgetNode :=
     WidgetNode.scrollClip
       (BoxStyle.col 0
         |>.withFixedSize sbWSub (pxToSub (max 1 rosterH)))
-      { offsetY := pxToSub scrollYPx, showScrollbar := false }
+      { offsetY := effOffsetSub, showScrollbar := false }
       rosterInner
       (some sidebarScrollId)
       (hitTestable := false)

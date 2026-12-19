@@ -241,6 +241,16 @@ partial def shapeKitWidgetTree (fonts : KitFontBank) (ac : Text.GlyphAtlasCache)
       shapedChildren := shapedChildren.push c'
     return (curAc, .mk wid focusable hitTestable style newPayload shapedChildren.toList)
 
+/-- Convert pure `LayoutScrollBox` descriptors from `LeanUI.Kit.AppShell` into `Runtime.ScrollRegion`s. -/
+@[inline] def toScrollRegions (boxes : List LayoutScrollBox) : List Runtime.ScrollRegion :=
+  boxes.map fun b =>
+    { id := b.id
+      bounds := b.bounds
+      limitY := b.limitY
+      offsetY := b.offsetY
+      textLines := b.textLines
+      hasScrollbar := b.hasScrollbar }
+
 /-- Build a `TreeShaper Text.GlyphAtlasCache` closure from an open `KitFontBank` (handling
 `beginUploads` / `finishUploads` for incremental GPU glyph atlas uploads). -/
 @[inline] def toTreeShaper (fonts : KitFontBank) : TreeShaper Text.GlyphAtlasCache :=
