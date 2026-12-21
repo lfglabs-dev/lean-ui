@@ -50,6 +50,10 @@ structure SwapchainBundle where
   backingImage : VkGpuImage := {}
   backingNeedsFullUpload : Bool := true
   backingInitialized : Bool := false
+  /-- Damage still owed to each swapchain image (`none` = clean since its last present). -/
+  imageDirty : Array (Option Rect) := #[]
+  /-- `true` once that image has been presented with a complete copy of the backing store. -/
+  imagePresented : Array Bool := #[]
   deriving Inhabited
 
 /-- Per-slot synchronization & staging objects (`MAX_FRAMES_IN_FLIGHT = 2`). -/
@@ -329,6 +333,8 @@ def recreateSwapchain (wsi : VkWsiState) (reqW reqH : Nat) : IO (VkWsiState × E
     canBlitDst, canBlitSrc, canTransferSrc := hasTransferSrc
     images, imageViews := views, renderFinishedSems := sems
     backingImage := backing, backingNeedsFullUpload := true, backingInitialized := false
+    imageDirty := Array.replicate images.size (some (⟨0, 0, extentW, extentH⟩ : Rect))
+    imagePresented := Array.replicate images.size false
   }
   return ({ cleared with
     bundle := some bundle
@@ -527,22 +533,33 @@ def submitAndPresentSwapchain (wsi : VkWsiState) (slot : Fin 2) (imgIdx : Nat)
     if committed then ref.modify fun s => { s with present := some (tp1 - tp0), endNs := tp1 }
   return ({ wsi with sm := sm' }, (ts1 - ts0).toUInt64, (tp1 - tp0).toUInt64, .ok committed)
 
-/-- Copy the entire resolved backing image to an acquired image of unknown age. -/
-def resolveBacking (dev : VkDeviceCtx) (cb : UInt64) (bundle : SwapchainBundle) (imgIdx : Nat) :
-    IO Unit := withArena fun a => do
+/-- Copy `copyRect` of the resolved backing image into swapchain image `imgIdx`.
+`preserve = true` keeps pixels outside `copyRect` (the image was already presented and only
+a sub-rectangle changed): the transition starts at `PRESENT_SRC_KHR` instead of `UNDEFINED`.
+Anything else discards the image and copies the full extent. -/
+def resolveBackingRect (dev : VkDeviceCtx) (cb : UInt64) (bundle : SwapchainBundle) (imgIdx : Nat)
+    (copyRect : Rect) (preserve : Bool) : IO Unit := withArena fun a => do
   let scImg := bundle.images[imgIdx]!
+  let fullVp : Rect := ⟨0, 0, bundle.extentW, bundle.extentH⟩
+  let clamped := LeanUI.Swapchain.intersectRectLocal copyRect fullVp
+  let keepOutside := preserve && !clamped.isEmpty && clamped != fullVp
+  let cx := if keepOutside then clamped.x else 0
+  let cy := if keepOutside then clamped.y else 0
+  let cw := if keepOutside then (max 0 clamped.w).toNat else bundle.extentW
+  let ch := if keepOutside then (max 0 clamped.h).toNat else bundle.extentH
   cmdTransitionImage dev cb scImg
     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT VK_ACCESS_2_NONE
     VK_PIPELINE_STAGE_2_TRANSFER_BIT VK_ACCESS_2_TRANSFER_WRITE_BIT
-    VK_IMAGE_LAYOUT_UNDEFINED VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    (if keepOutside then VK_IMAGE_LAYOUT_PRESENT_SRC_KHR else VK_IMAGE_LAYOUT_UNDEFINED)
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
 
   if bundle.format == VK_FORMAT_R8G8B8A8_UNORM then
-    let reg ← a.write (encImageCopy2 0 0 0 0 bundle.extentW.toUInt32 bundle.extentH.toUInt32)
+    let reg ← a.write (encImageCopy2 cx cy cx cy cw.toUInt32 ch.toUInt32)
     let info ← a.write (encCopyImageInfo2 bundle.backingImage.image VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
       scImg VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 1 reg)
     callVoid dev.fns.cmdCopyImage2 cb info.toUInt64
   else
-    let reg ← a.write (encImageBlit2 0 0 bundle.extentW bundle.extentH 0 0 bundle.extentW bundle.extentH)
+    let reg ← a.write (encImageBlit2 cx cy (cx + cw) (cy + ch) cx cy (cx + cw) (cy + ch))
     let info ← a.write (encBlitImageInfo2 bundle.backingImage.image VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
       scImg VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 1 reg VK_FILTER_NEAREST)
     callVoid dev.fns.cmdBlitImage2 cb info.toUInt64
@@ -551,6 +568,11 @@ def resolveBacking (dev : VkDeviceCtx) (cb : UInt64) (bundle : SwapchainBundle) 
     VK_PIPELINE_STAGE_2_TRANSFER_BIT VK_ACCESS_2_TRANSFER_WRITE_BIT
     VK_PIPELINE_STAGE_2_NONE VK_ACCESS_2_NONE
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+
+/-- Copy the entire resolved backing image to an acquired image of unknown age. -/
+def resolveBacking (dev : VkDeviceCtx) (cb : UInt64) (bundle : SwapchainBundle) (imgIdx : Nat) :
+    IO Unit :=
+  resolveBackingRect dev cb bundle imgIdx ⟨0, 0, bundle.extentW, bundle.extentH⟩ false
 
 /-- Phase 1 (`vkPresent`): upload ONLY `dirtyOpt` (or full viewport after backing init) via
 bounded `4 MiB` chunked row strips into the persistent `R8G8B8A8_UNORM` backing image, then

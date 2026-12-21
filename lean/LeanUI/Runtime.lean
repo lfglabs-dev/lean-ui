@@ -751,24 +751,31 @@ theorem coalesceEventRuns_sources (runs : Array Wayland.EventRun) :
     (coalesceEventRuns runs).map (·.source) = runs.map (·.source) := by
   simp [coalesceEventRuns, Array.map_map, Function.comp_def]
 
-/-- Execute one frame tick:
-1. Pump Wayland events (`Wayland.pumpEvents`) and reduce them through `stepEvent`.
-2. Check `needsRedraw rt.damage`: if `false`, skip rendering completely (`quiescentSkips + 1`).
-3. If `needsRedraw rt.damage == true`, build the `Scene`, render via `Vulkan.renderFrame`, and
-   clear `rt.damage` to `none`. -/
-def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
+/-- Pump Wayland events and reduce them. Returns the state and the nanos spent in the pump,
+so `runWindow` can record `pump_us` after an input-first poll. -/
+def pumpAndApplyEvents {σ : Type} (rt : RuntimeState σ)
     (onEvent : RuntimeState σ → σ → Event → σ × Damage)
-    (view : RuntimeState σ → IO (FrameView × List ScrollRegion))
     (focusChange : σ → σ → Event → Option Nat := fun _ _ _ => none)
     (focusTraps : σ → List (List EntityId) := fun _ => [])
     (imeSessionKey : σ → String := fun _ => "")
+    (clearPreedit : σ → σ × Bool := fun s => (s, false)) :
+    IO (RuntimeState σ × Nat) := do
+  let pumpStart ← FrameStats.start rt.frameStats
+  let (wl1, runs) ← Wayland.pumpEventRuns rt.wayland
+  let st := applyEventRuns { rt with wayland := wl1 } (coalesceEventRuns runs)
+    onEvent focusChange focusTraps imeSessionKey clearPreedit
+  let pumpEnd ← FrameStats.start rt.frameStats
+  return (st, pumpEnd - pumpStart)
+
+/-- Render a frame whose events have already been applied by `pumpAndApplyEvents`.
+`pumpNs` is written into `FrameStats.pump` (zero when this function pumps nothing itself). -/
+def renderPreparedFrameWithRegions {σ : Type} (rt : RuntimeState σ) (pumpNs : Nat)
+    (onEvent : RuntimeState σ → σ → Event → σ × Damage)
+    (view : RuntimeState σ → IO (FrameView × List ScrollRegion))
     (clearPreedit : σ → σ × Bool := fun s => (s, false))
     (images : Option (σ → ImageStore) := none) :
     IO (RuntimeState σ) := do
-  let pumpStart ← FrameStats.start rt.frameStats
-  let (wl1, runs) ← Wayland.pumpEventRuns rt.wayland
-  let mut st := applyEventRuns { rt with wayland := wl1 } (coalesceEventRuns runs)
-    onEvent focusChange focusTraps imeSessionKey clearPreedit
+  let mut st := rt
   if !needsRedraw st.damage then
     -- Quiescent: `cullSubtreeDamage` / empty damage means nothing to rasterize.
     return { st with quiescentSkips := st.quiescentSkips + 1, damage := none }
@@ -791,7 +798,7 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
   if let some ref := st.frameStats then
     let viewEnd ← IO.monoNanosNow
     let area := st.damage.elim 0 fun r => (r.w * r.h).toNat
-    ref.modify fun s => { s with pump := frameT0 - pumpStart, damage := area, view := viewEnd - viewStart }
+    ref.modify fun s => { s with pump := pumpNs, damage := area, view := viewEnd - viewStart }
   let activeScrollbarDrag := reconcileScrollbarDrag st.activeScrollbarDrag scrollRegions st.focus.admits
   let prevHitRegions := st.hitRegions
   let prevFocusOwner := st.focus.owner
@@ -933,6 +940,23 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
     framesRendered := st.framesRendered + 1
     lastFrameTotalNs := (frameT1 - frameT0).toUInt64
   }
+
+/-- Execute one frame tick:
+1. Pump Wayland events (`Wayland.pumpEvents`) and reduce them through `stepEvent`.
+2. Check `needsRedraw rt.damage`: if `false`, skip rendering completely (`quiescentSkips + 1`).
+3. If `needsRedraw rt.damage == true`, build the `Scene`, render via `Vulkan.renderFrame`, and
+   clear `rt.damage` to `none`. -/
+def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
+    (onEvent : RuntimeState σ → σ → Event → σ × Damage)
+    (view : RuntimeState σ → IO (FrameView × List ScrollRegion))
+    (focusChange : σ → σ → Event → Option Nat := fun _ _ _ => none)
+    (focusTraps : σ → List (List EntityId) := fun _ => [])
+    (imeSessionKey : σ → String := fun _ => "")
+    (clearPreedit : σ → σ × Bool := fun s => (s, false))
+    (images : Option (σ → ImageStore) := none) :
+    IO (RuntimeState σ) := do
+  let (pumped, pumpNs) ← pumpAndApplyEvents rt onEvent focusChange focusTraps imeSessionKey clearPreedit
+  renderPreparedFrameWithRegions pumped pumpNs onEvent view clearPreedit images
 
 /-- Frame tick for views without independently scrollable input regions.
     Preserves any modal `rt.focus.traps` pre-populated on `rt` when no explicit `focusTraps`
@@ -1171,8 +1195,14 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
           rt := rt.stepEvent (onEvent rt) ev
       rt := { rt with wayland := { rt.wayland with axisSource := wl.axisSource } }
     else
-      let before := rt.app
       if let some ref := probe then ref.set {}
+      -- Input first: key, text and pointer events are reduced before the app is polled, so a
+      -- focused field receives them on this wakeup instead of one frame later.
+      if rt.windowFocused && rt.lastImeOwner.isNone && (externalTextFocus rt.app).isSome then
+        rt := { rt with lastImeOwner := some externalTextOwner, lastImeContext := imeSessionKey rt.app }
+      let (pumped, pumpNs) ← pumpAndApplyEvents rt onEvent focusChange focusTraps imeSessionKey clearPreedit
+      rt := pumped
+      let before := rt.app
       let pollT0 ← FrameStats.start probe
       let (app, damage) ← pollFrame rt
       let pollEnd ← FrameStats.start probe
@@ -1185,13 +1215,12 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
       if let some target := focusChange before app (.time 0) then
         rt := { rt.requestFocus target rt.viewportDeviceRect with pendingFocusTarget := some target }
       let rendered := rt.framesRendered
-      -- Promote external text ownership immediately when `pollFrame` just discovered a focused field
-      -- so dead-key `.preedit` / `.imeBatch` / `.text` pumped on the same tick are never dropped.
+      -- Promote again when `pollFrame` itself just discovered a focused field.
       if rt.windowFocused && rt.lastImeOwner.isNone && (externalTextFocus rt.app).isSome then
         rt := { rt with lastImeOwner := some externalTextOwner, lastImeContext := imeSessionKey rt.app }
       -- Textures for `Prim.image` (a web view's latest frame), read by every render path.
       rt := { rt with vulkan := { rt.vulkan with images := images rt.app } }
-      rt ← stepFrameWithRegions rt onEvent view focusChange focusTraps imeSessionKey clearPreedit (some images)
+      rt ← renderPreparedFrameWithRegions rt pumpNs onEvent view clearPreedit (some images)
       if let some out := log then
         if rt.framesRendered != rendered && rt.vulkan.backend != .cpuShm then
           out.write (pollEnd - pollT0) rt.lastFrameTotalNs.toNat

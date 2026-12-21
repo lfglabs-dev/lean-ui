@@ -228,8 +228,12 @@ def coalesceDrawOps (insts : Array GpuPrimRecord) (ops : Array RenderOp)
   let clip := effectiveCoalesceClip insts activeClip
   (ops.foldl (coalesceDrawOpFastStep insts clip) (#[], 0, true, false)).1
 
-/-- Purely lower a `Scene` into `GpuPrimRecord`s, `RoundedClipNode`s, and ordered `RenderOp`s. -/
-def lowerScene (vw vh : Nat) (scene : Scene) (images : ImageStore := #[]) : LoweredFrame := Id.run do
+/-- Purely lower a `Scene` into `GpuPrimRecord`s, `RoundedClipNode`s, and ordered `RenderOp`s.
+`cullArea = none` lowers the whole viewport. `some ca` drops draws, shadows, blurs and layers
+whose clip is disjoint from `ca`; the clip and layer stacks stay identical to a full lower so
+nesting outside the culled region is unchanged. -/
+def lowerScene (vw vh : Nat) (scene : Scene) (images : ImageStore := #[])
+    (cullArea : Option Rect := none) : LoweredFrame := Id.run do
   let vp : Rect := ⟨0, 0, vw, vh⟩
   let mut insts : Array GpuPrimRecord := #[]
   let mut clips : Array RoundedClipNode := #[]
@@ -276,7 +280,10 @@ def lowerScene (vw vh : Nat) (scene : Scene) (images : ImageStore := #[]) : Lowe
     | .layerPush opacity =>
       let clamped := intersectRectLocal curClip vp
       let depth := layerStack.length
-      if skipDepth > 0 || clamped.isEmpty || depth >= 4 then
+      let culled := match cullArea with
+        | some ca => (intersectRectLocal clamped ca).isEmpty
+        | none => false
+      if skipDepth > 0 || clamped.isEmpty || depth >= 4 || culled then
         skipDepth := skipDepth + 1
         layerStack := (depth, min opacity 255, clamped, true, rclipStack, clipStack) :: layerStack
       else
@@ -303,11 +310,17 @@ def lowerScene (vw vh : Nat) (scene : Scene) (images : ImageStore := #[]) : Lowe
           }
           ops := ops.push (.layerPop slot clamped compIdx)
     | .backdropBlur sigma =>
-      if skipDepth == 0 && sigma > 0 then
+      let culled := match layerStack, cullArea with
+        | (_, _, cl, _, _, _) :: _, some ca => (intersectRectLocal cl ca).isEmpty
+        | _, _ => false
+      if skipDepth == 0 && sigma > 0 && !culled then
         needsBlur := true
         ops := ops.push (.backdropBlur sigma)
     | _ =>
-      if skipDepth > 0 || curClip.isEmpty || !prim.intersects curClip then continue
+      let eff := match cullArea with
+        | some ca => intersectRectLocal curClip ca
+        | none => curClip
+      if skipDepth > 0 || eff.isEmpty || !prim.intersects eff then continue
       match prim with
       | .quad r fill rad bw border =>
         let radii := (rad, rad, rad, rad)
@@ -357,7 +370,10 @@ def lowerScene (vw vh : Nat) (scene : Scene) (images : ImageStore := #[]) : Lowe
           let halo : Int := if sigma == 0 then 0 else (sigma + (sigma - 1) * 2 : Nat)
           let support : Rect := ⟨r.x - halo, r.y - halo, r.w + 2 * halo, r.h + 2 * halo⟩
           let clipped := intersectRectLocal curClip (intersectRectLocal vp support)
-          if !clipped.isEmpty then
+          let shadowCulled := match cullArea with
+            | some ca => (intersectRectLocal clipped ca).isEmpty
+            | none => false
+          if !clipped.isEmpty && !shadowCulled then
             let mx := max 0 (clipped.x - halo)
             let my := max 0 (clipped.y - halo)
             let mw := (min (vw : Int) (clipped.right + halo) - mx).toNat
@@ -478,8 +494,10 @@ def packClipNodes (clips : Array RoundedClipNode) : ByteArray := Id.run do
   return buf
 
 /-- The ordered scene whose pixels are in the backing image. Never trust application
-    damage to describe GPU changes. A structural edit can change the entire suffix. -/
-private def replayArea (vp : Rect) (old new : Scene) : Rect := Id.run do
+    damage to describe GPU changes. A structural edit can change the entire suffix.
+    `Prim.bounds` is `none` for `.backdropBlur`, `.layerPush` and `.layerPop`, so a diff
+    span that contains one of them returns the whole viewport. -/
+def replayArea (vp : Rect) (old new : Scene) : Rect := Id.run do
   let common := min old.size new.size
   let mut start := 0
   for i in [:common] do
@@ -499,15 +517,56 @@ private def replayArea (vp : Rect) (old new : Scene) : Rect := Id.run do
       damage := Damage.add damage (intersectRectLocal vp r)
   return damage.getD vp
 
-private def localScene (scene : Scene) : Bool :=
-  scene.all fun p => match p with
-    | .backdropBlur _ | .image .. | .layerPush _ | .layerPop => false
-    | _ => true
+/-- Rects overlap as half-open pixel sets. -/
+private def rectsOverlap (a b : Rect) : Bool :=
+  !a.isEmpty && !b.isEmpty &&
+    !(a.right ≤ b.x || b.right ≤ a.x || a.bottom ≤ b.y || b.bottom ≤ a.y)
+
+/-- Replay region when non-local effects may be present. A base-target `.backdropBlur` blurs the
+full viewport regardless of `clipPush`, so it always forces a full replay. Inside a `.layerPush`,
+a `.backdropBlur` is restricted to the layer clip `cl` (expanded by the three-pass halo
+`σ + 2(σ-1)`), and a layer whose clip meets the local diff forces a full replay. An image whose
+resolved identity or backing handle changed does too; effects disjoint from the local diff are
+skipped by `lowerScene`'s culling. -/
+def scopedReplayArea (vp : Rect) (old new : Scene) (imageChanged : Bool) : Rect := Id.run do
+  let base := replayArea vp old new
+  if base == vp || imageChanged then return vp
+  for scene in [old, new] do
+    let mut clipStack : List Rect := [vp]
+    let mut layerStack : List (Rect × List Rect) := []
+    for prim in scene do
+      let cur := clipStack.head?.getD vp
+      match prim with
+      | .clipPush r | .clipPushRounded r _ =>
+        clipStack := intersectRectLocal cur r :: clipStack
+      | .clipPop =>
+        if let _ :: tail := clipStack then
+          if !tail.isEmpty then clipStack := tail
+      | .layerPush _ =>
+        let clamped := intersectRectLocal cur vp
+        if rectsOverlap clamped base then return vp
+        layerStack := (clamped, clipStack) :: layerStack
+        clipStack := [clamped]
+      | .layerPop =>
+        if let (clamped, outerClips) :: rest := layerStack then
+          layerStack := rest
+          clipStack := outerClips
+          if rectsOverlap clamped base then return vp
+      | .backdropBlur sigma =>
+        if sigma > 0 then
+          match layerStack with
+          | [] => return vp
+          | (cl, _) :: _ =>
+            let halo : Int := (sigma + (sigma - 1) * 2 : Nat)
+            let sup := intersectRectLocal vp ⟨cl.x - halo, cl.y - halo, cl.w + 2 * halo, cl.h + 2 * halo⟩
+            if rectsOverlap sup base then return vp
+      | _ => pure ()
+  return base
 
 /-- Phase 2 instanced GPU pipeline, descriptor sets, dynamic SSBOs, 8-layer atlas,
 4-layer offscreen pool, and ping-pong compute blur targets. -/
 structure VkInstancedPipeline where
-  previous : Option (UInt64 × UInt64 × Nat × Nat × Color × Scene) := none
+  previous : Option (UInt64 × UInt64 × Nat × Nat × Color × Scene × Option (Nat × Nat × Nat × Bool) × Option Nat × UInt64 × Bool) := none
   targetFormat : UInt32 := VK_FORMAT_B8G8R8A8_UNORM
   sampler : UInt64 := 0
   pipelineCache : UInt64 := 0
@@ -1249,7 +1308,7 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
     (targetSrcStage : UInt64) (vw vh : Nat) (clearColor : Color)
     (atlas : Text.GlyphAtlasCache) (scene : Scene) (forceAtlasReset : Bool := false)
     (images : ImageStore := #[]) (reuse : Bool := false) :
-    IO (VkInstancedPipeline × Except String (Nat × Nat × Nat)) := do
+    IO (VkInstancedPipeline × Except String (Nat × Nat × Nat × Rect)) := do
   -- Every fallible step below comes before rendering starts, and leaves `cb` recording (the upload
   -- flushes re-begin it even when their submit fails). On failure, the commands recorded so far
   -- (uploads, the image's queue-family barriers) are submitted and waited for, so the returned
@@ -1257,7 +1316,7 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
   -- failed submit (device loss, out of memory) the pipeline is only fit for destruction, which is
   -- what both callers do (CPU fallback; the readback's owners destroy it).
   let fail (q : VkInstancedPipeline) (e : String) :
-      IO (VkInstancedPipeline × Except String (Nat × Nat × Nat)) := do
+      IO (VkInstancedPipeline × Except String (Nat × Nat × Nat × Rect)) := do
     let _ ← callRes dev.fns.endCommandBuffer cb
     let sr ← submitAndWaitSync dev cb fence
     let _ ← callRes dev.fns.resetCommandBuffer cb 0
@@ -1277,6 +1336,8 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
   let shown : ImageStore := match images[0]? with
     | some img => if pImg.imageGen == some img.generation then #[img] else #[]
     | none => #[]
+  let shownKey : Option (Nat × Nat × Nat × Bool) :=
+    shown[0]?.map fun im => (im.generation, im.width, im.height, im.dmabuf.isSome)
   -- This slot's previous frame is complete: point its descriptor at the current texture.
   let pSlot ← do
     let mut q := { pImg with frameNo := pImg.frameNo + 1 }
@@ -1284,7 +1345,20 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
       updateGfxDescriptorSet dev q slotIdx
       q := { q with slotViews := q.slotViews.set! slotIdx q.imageTex.view }
     pure q
-  let lowered := lowerScene vw vh scene shown
+
+  let vp : Rect := ⟨0, 0, vw, vh⟩
+  -- Area is known before lowering so CPU instance culling can drop draws outside it.
+  let area := match p.previous with
+    | some (img, view, width, height, bg, old, prevShownKey, prevGen, prevHandle, prevImported) =>
+      let imageChanged := shownKey != prevShownKey || pSlot.imageGen != prevGen ||
+        pSlot.imageTex.image != prevHandle || pSlot.imageImported != prevImported
+      if reuse && atlas.pendingUploads.isNone && img == targetImg && view == targetView &&
+          width == vw && height == vh && bg == clearColor && p.atlasInitialized &&
+          !forceAtlasReset && p.lastAtlasGen == atlas.generation && atlas.gpuDirtyRects.isEmpty then
+        scopedReplayArea vp old scene imageChanged
+      else vp
+    | none => vp
+  let lowered := lowerScene vw vh scene shown (if area == vp then none else some area)
   let p1 ← match ← ensureAuxTargets dev pSlot lowered.needsLayers lowered.needsBlur vw vh with
     | .error e => return ← fail pSlot e
     | .ok x => pure x
@@ -1300,17 +1374,10 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
   let p3 := p2
   let atlasBytes := glyphBytes + imageBytes
 
-  let vp : Rect := ⟨0, 0, vw, vh⟩
-  let snapshot := if localScene scene && atlas.pendingUploads.isNone then
-      some (targetImg, targetView, vw, vh, clearColor, scene) else none
-  let area := match p.previous with
-    | some (img, view, width, height, bg, old) =>
-      if reuse && snapshot.isSome && img == targetImg && view == targetView &&
-          width == vw && height == vh && bg == clearColor && p.atlasInitialized &&
-          !forceAtlasReset && p.lastAtlasGen == atlas.generation && atlas.gpuDirtyRects.isEmpty then
-        replayArea vp old scene
-      else vp
-    | none => vp
+  let snapshot :=
+    if atlas.pendingUploads.isNone then
+      some (targetImg, targetView, vw, vh, clearColor, scene, shownKey, p3.imageGen, p3.imageTex.image, p3.imageImported)
+    else none
   let preserve := area != vp
   cmdTransitionImage dev cb targetImg
     (if preserve then VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT else targetSrcStage) VK_ACCESS_2_NONE
@@ -1371,6 +1438,7 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
       setScissor clipped
       callVoid dev.fns.cmdDraw cb 4 cnt.toUInt64 0 first.toUInt64
     | .layerPush slot clip =>
+      if preserve && (intersectRectLocal clip area).isEmpty then continue
       callVoid dev.fns.cmdEndRendering cb
       cmdTransitionImage dev cb p3.layerImage.image
         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT VK_ACCESS_2_SHADER_READ_BIT
@@ -1381,6 +1449,7 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
       bindGfxState p3.gfxPipeRgba vw vh
       targetStack := (p3.layerImage.image, lv, false, some slot.toUInt32, clip) :: targetStack
     | .layerPop slot clip compIdx =>
+      if preserve && (intersectRectLocal clip area).isEmpty then continue
       callVoid dev.fns.cmdEndRendering cb
       cmdTransitionImage dev cb p3.layerImage.image
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
@@ -1392,6 +1461,8 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
       setScissor clip
       callVoid dev.fns.cmdDraw cb 4 1 0 compIdx.toUInt64
     | .backdropBlur sigma =>
+      if preserve && targetStack.head?.any (fun (_, _, _, _, cl) => (intersectRectLocal cl area).isEmpty) == some true then
+        continue
       if let (curImg, _, _, layerOpt, cl) :: _ := targetStack then
         let baseL := layerOpt.getD 0
         -- When blurring inside a clipped layer, restrict blit/blur to `cl` so uninitialized
@@ -1488,7 +1559,8 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
   -- first frame that may free it; `frameNo` already counts the frame being recorded, hence `n + 3`.
   let (old, keep) := p3.retired.partition (fun (_, n) => n + 3 ≤ p3.frameNo)
   for (im, _) in old do destroyGpuImage dev im
-  return ({ p3 with retired := keep, previous := snapshot }, .ok (lowered.instances.size, instRaw.size, atlasBytes))
+  return ({ p3 with retired := keep, previous := snapshot },
+    .ok (lowered.instances.size, instRaw.size, atlasBytes, area))
 
 /-- Execute a Phase 2 (`vkInstanced`) swapchain frame: acquire, record instanced SDF/glyph
 passes into the persistent RGBA backing image, submit, and present. -/
@@ -1536,18 +1608,23 @@ def presentInstancedScene (wsi : VkWsiState) (pipe : VkInstancedPipeline)
   | (pipeE, .error e) =>
     let _ ← callRes dev.fns.endCommandBuffer cb
     return (st2, pipeE, .deviceLost e, 0, 0, 0)
-  | (pipe', .ok (primCount, ssboBytes, atlasBytes)) =>
+  | (pipe', .ok (primCount, ssboBytes, atlasBytes, area)) =>
     cmdTransitionImage dev cb target.image
       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
       VK_PIPELINE_STAGE_2_TRANSFER_BIT VK_ACCESS_2_TRANSFER_READ_BIT
       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-    resolveBacking dev cb bundle imgIdx
+    let vp : Rect := ⟨0, 0, bundle.extentW, bundle.extentH⟩
+    let dirty1 := bundle.imageDirty.map fun d => some (d.elim area (·.union area))
+    let alreadyPresented := !recreated && bundle.imagePresented[imgIdx]? == some true
+    let copyRect := if alreadyPresented then intersectRectLocal vp ((dirty1[imgIdx]?.join).getD vp) else vp
+    let keepOutside := alreadyPresented && !copyRect.isEmpty && copyRect != vp
+    resolveBackingRect dev cb bundle imgIdx copyRect keepOutside
     let _ ← callRes dev.fns.endCommandBuffer cb
     let tr1 ← IO.monoNanosNow
     if let some ref := probe then ref.modify fun s => { s with record := some (tr1 - tr0) }
 
-    -- Incremental present must not inherit a possibly incomplete app hint.
-    let (st3, subNs, presNs, res) ← submitAndPresentSwapchain st2 slot imgIdx bundle none prePresent probe
+    let presentDirty := if keepOutside then some copyRect else none
+    let (st3, subNs, presNs, res) ← submitAndPresentSwapchain st2 slot imgIdx bundle presentDirty prePresent probe
     match res with
     | .error e =>
       onPresentAborted
@@ -1556,7 +1633,11 @@ def presentInstancedScene (wsi : VkWsiState) (pipe : VkInstancedPipeline)
       if !committed then
         onPresentAborted
         return (st3, { pipe' with previous := none }, .needsRecreate, primCount, ssboBytes, atlasBytes)
-      let ready := { bundle with backingInitialized := true, backingNeedsFullUpload := true }
+      let ready := { bundle with
+        backingInitialized := true
+        backingNeedsFullUpload := true
+        imageDirty := dirty1.set! imgIdx none
+        imagePresented := bundle.imagePresented.set! imgIdx true }
       return ({ st3 with bundle := some ready }, pipe', .presented ssboBytes acqNs (tr1 - tr0).toUInt64 subNs presNs, primCount, ssboBytes, atlasBytes)
 
 /-- Offscreen headless Vulkan 1.3 readback context (no Wayland display required — runs in CI

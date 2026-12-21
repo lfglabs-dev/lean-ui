@@ -17,6 +17,15 @@ WSI swapchain images (e.g. `MAILBOX` triple buffering), enforcing:
 -/
 namespace LeanUI.Swapchain
 
+/-- Intersection of two axis-aligned rects. Defined here so the per-image damage ledger
+stays free of the Vulkan pipeline (which has the same formula as `intersectRectLocal`). -/
+@[inline] def intersectRectLocal (a b : Rect) : Rect :=
+  let x0 := max a.x b.x
+  let y0 := min (max a.y b.y) (max a.bottom b.bottom)
+  let x1 := max x0 (min a.right b.right)
+  let y1 := max y0 (min a.bottom b.bottom)
+  { x := x0, y := y0, w := x1 - x0, h := y1 - y0 }
+
 /-- Number of concurrent CPU/GPU frame slots (`MAX_FRAMES_IN_FLIGHT`). -/
 def maxFramesInFlight : Nat := 2
 
@@ -270,6 +279,30 @@ def destroy (s : SwapchainState) : SwapchainState :=
     images := []
     imageFence := []
     waitIdleDone := true }
-
 end SwapchainState
+
+/-- Union `area` into every per-image damage slot. `none` means the slot is clean. -/
+def recordBackingDamage (dirty : List (Option Rect)) (area : Rect) : List (Option Rect) :=
+  dirty.map fun slot =>
+    match slot with
+    | none => some area
+    | some d => some (d.union area)
+
+/-- Rectangle copied from the backing image into swapchain image `imgIdx`.
+An image that has never been presented is copied in full (`vp`); a presented image copies
+only its accumulated damage, intersected with `vp`. -/
+def resolveCopyRect (vp : Rect) (initialized : List Bool) (dirty : List (Option Rect))
+    (imgIdx : Nat) : Rect :=
+  if initialized[imgIdx]? != some true then vp
+  else intersectRectLocal vp ((dirty[imgIdx]?.join).getD vp)
+
+/-- A committed present marks `imgIdx` initialized and clears its damage.
+An aborted present (`committed = false`) leaves both lists unchanged. -/
+def commitImagePresent (initialized : List Bool) (dirty : List (Option Rect)) (imgIdx : Nat)
+    (committed : Bool) : List Bool × List (Option Rect) :=
+  if committed then
+    (initialized.set imgIdx true, dirty.set imgIdx none)
+  else
+    (initialized, dirty)
+
 end LeanUI.Swapchain

@@ -1338,8 +1338,9 @@ def renderAndPresentGpu (ctx : VulkanContext) (clearColor : Color) (atlas : Text
   let some sess := ctx.gpuSession | return (ctx, atlas, false, false)
   match ctx.backend, sess.pipe with
   | .vkInstanced, some pipe =>
-    -- Backdrop blur, opacity layers, and explicit full-repaint overrides present the whole surface.
-    let presentDirty := if forceFull || hasGlobalEffect scene then none else dirty
+    -- Explicit full-repaint overrides present the whole surface. Backdrop blur, opacity layers
+    -- and images are scoped inside `presentInstancedScene` instead of vetoed here.
+    let presentDirty := if forceFull then none else dirty
     let (wsi', pipe', outcome, primCount, ssboBytes, atlasBytes) ←
       Vk.presentInstancedScene sess.wsi pipe ctx.width ctx.height clearColor atlas scene presentDirty prePresent onPresentAborted ctx.images probe
     let allocBytes ← wsi'.dev.allocatedBytes.get
