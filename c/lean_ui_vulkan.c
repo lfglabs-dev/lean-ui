@@ -75,11 +75,7 @@ uint8_t lean_ui_same_rows(b_lean_obj_arg a, b_lean_obj_arg b, size_t off,
 typedef uint64_t (*fn6_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 static double icon_coord(const uint8_t *p) { return (int)p[0]+256*(int)p[1]-128; }
-static int seg_near(const uint8_t *q, double xlo, double xhi, double lo, double hi, double c) {
-  double ax=icon_coord(q), ay=icon_coord(q+2), bx=icon_coord(q+4), by=icon_coord(q+6);
-  return (ax<bx?ax:bx)-c<=xhi && (ax>bx?ax:bx)+c>=xlo && (ay<by?ay:by)-c<=hi && (ay>by?ay:by)+c>=lo;
-}
-/* Match rasterizeIconReference: 16 pixel-center samples, arbitrary stroke_tenths, bounded w*h. */
+/* Analytic coverage: min distance from the pixel centre to any stroke segment, one pixel wide. */
 lean_obj_res lean_ui_icon_mask(b_lean_obj_arg segments, size_t w, size_t h, uint32_t st) {
 #ifdef __clang__
 #pragma STDC FP_CONTRACT OFF
@@ -88,25 +84,26 @@ lean_obj_res lean_ui_icon_mask(b_lean_obj_arg segments, size_t w, size_t h, uint
   lean_obj_res out = lean_alloc_sarray(1,w*h,w*h);
   uint8_t *dst = lean_sarray_cptr(out); memset(dst, 0, w*h);
   const uint8_t *p = lean_sarray_cptr(segments); size_t n = lean_sarray_size(segments)/8;
-  double rad = (double)st / 10.0, r2 = rad*rad, c = rad + 0.5, dw = (double)w;
+  double rad = (double)st / 10.0, dw = (double)w, pw = 160.0/dw, c = rad + pw;
   for (size_t y=0; y<h; ++y) {
-    double lo = (double)y*160.0/dw, hi = (double)(y+1)*160.0/dw;
-    int any = 0; for (size_t j=0; j<n && !any; ++j) any = seg_near(p+8*j, -1e9, 1e9, lo, hi, c);
+    double cy = ((double)y+0.5)*pw, lo = cy-c, hi = cy+c;
+    int any = 0;
+    for (size_t j=0; j<n && !any; ++j) {
+      double ay=icon_coord(p+8*j+2), by=icon_coord(p+8*j+6);
+      any = (ay<by?ay:by)<=hi && (ay>by?ay:by)>=lo;
+    }
     if (!any) continue;
     for (size_t x=0; x<w; ++x) {
-      double xlo = (double)x*160.0/dw, xhi = (double)(x+1)*160.0/dw;
-      unsigned cov = 0; for (size_t j=0; j<n && !cov; ++j) cov = seg_near(p+8*j, xlo, xhi, lo, hi, c);
-      if (!cov) continue; else cov = 0;
-      for (unsigned sy=0; sy<4; ++sy) for (unsigned sx=0; sx<4; ++sx) {
-        double px=(x+(sx+0.5)/4)*160/dw, py=(y+(sy+0.5)/4)*160/dw;
-        for (size_t j=0; j<n; ++j) {
-          const uint8_t *q=p+8*j; double ax=icon_coord(q), ay=icon_coord(q+2);
-          double dx=icon_coord(q+4)-ax, dy=icon_coord(q+6)-ay, vx=px-ax, vy=py-ay, len=dx*dx+dy*dy;
-          double t=len ? (vx*dx+vy*dy)/len : 0; t=t<0 ? 0 : t>1 ? 1 : t;
-          double ex=vx-t*dx, ey=vy-t*dy; if (ex*ex+ey*ey<=r2) { ++cov; break; }
-        }
+      double cx = ((double)x+0.5)*pw, best = 1e300;
+      for (size_t j=0; j<n; ++j) {
+        const uint8_t *q=p+8*j; double ax=icon_coord(q), ay=icon_coord(q+2);
+        double dx=icon_coord(q+4)-ax, dy=icon_coord(q+6)-ay, vx=cx-ax, vy=cy-ay, len=dx*dx+dy*dy;
+        double t=len ? (vx*dx+vy*dy)/len : 0; t=t<0 ? 0 : t>1 ? 1 : t;
+        double ex=vx-t*dx, ey=vy-t*dy, d2=ex*ex+ey*ey; if (d2<best) best=d2;
       }
-      dst[y*w+x]=(cov*255+8)/16;
+      double cov = 0.5 + (rad - sqrt(best)) / pw;
+      cov = cov<0 ? 0 : cov>1 ? 1 : cov;
+      dst[y*w+x] = (uint8_t)(cov*255.0 + 0.5);
     }
   }
   return out;

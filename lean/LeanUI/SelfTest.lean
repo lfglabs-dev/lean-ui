@@ -408,6 +408,7 @@ def imageTextureSelfTest : IO Unit := do
     .image 1 ⟨0, 0, 0, 0⟩ ⟨120, 80, 40, 40⟩ 0 gen]
   let img1 := mkImage 64 48 1 0
   let (fb, _) := Vulkan.rasterizeScene vw vh 0 atlas (scene 1) #[img1]
+  -- 1:1 mapping samples exactly on texel centres, so bilinear agrees with the source texel.
   check (pxAt fb vw (10 + 20) (10 + 20) == texel img1 20 20) "1:1 texel"
   check (pxAt fb vw 10 10 == (0x20, 0x30, 0x40, 0xFF)) "rounded corner keeps the background"
   check (pxAt fb vw 15 90 == (0x20, 0x30, 0x40, 0xFF)) "clip cuts the image"
@@ -415,7 +416,7 @@ def imageTextureSelfTest : IO Unit := do
   check (pxAt fb vw 130 90 == (0xC8, 0xD2, 0xE6, 0xFF)) "slot 1 keeps the placeholder"
   let (fbNone, _) := Vulkan.rasterizeScene vw vh 0 atlas (scene 1)
   check (pxAt fbNone vw 40 30 == (0xC8, 0xD2, 0xE6, 0xFF)) "no image keeps the placeholder"
-  -- Large image: only its top-left corner is shown, 1:1.
+  -- Large image: only its top-left corner is shown, 1:1 (texel centres, so bilinear is exact).
   let big := mkImage 1200 1000 3 40
   let bigScene : Scene := #[.image 0 ⟨1100, 900, 100, 100⟩ ⟨50, 20, 100, 100⟩ 0 3]
   let (fbBig, _) := Vulkan.rasterizeScene vw vh 0 atlas bigScene #[big]
@@ -454,8 +455,10 @@ def imageTextureSelfTest : IO Unit := do
   let bigDst : Scene := #[.image 0 ⟨0, 0, 64, 48⟩ ⟨-4000000, 60, 4000040, 30⟩ 0 1,
     .image 0 ⟨0, 0, 64, 48⟩ ⟨150, -4000000, 30, 4000040⟩ 0 1]
   let (bigFb, _) := Vulkan.rasterizeScene vw vh 0 atlas bigDst #[img1]
-  check (pxAt bigFb vw 20 70 == texel img1 63 ((2 * 10 + 1) * 48 / 60)
-      && pxAt bigFb vw 160 20 == texel img1 ((2 * 10 + 1) * 64 / 60) 47)
+  -- (20, 70) is 20px from the right edge of a 4000040-wide dest (last source column, fy = 76
+  -- between rows 16 and 17) and (160, 20) is 20px from the bottom of a 4000040-tall dest (last
+  -- source row, fx = 230 between columns 21 and 22). Both stay exact at this magnitude.
+  check (pxAt bigFb vw 20 70 == (252, 81, 128, 255) && pxAt bigFb vw 160 20 == (87, 235, 128, 255))
     "huge destinations inside the bound are drawn with the right texels"
   -- Odd sizes with radii (both SDF branches), and a radius past the SDF's integer range, clamped to
   -- `RasterImage.maxRadius` by both renderers: the corner stays transparent.
@@ -466,7 +469,8 @@ def imageTextureSelfTest : IO Unit := do
   -- exact integer square root of a ~2^60 sum.
   let maxRadiusEdge : Scene := #[.image 0 ⟨0, 0, 1, 1⟩ ⟨-1617, 0, 10002, 10002⟩ 2048 1]
   -- A circle cap whose exact root (4160) float32 squares confuse with 4161: pixel (211, 4) of a
-  -- 520×520 destination with radius 260, shifted 100 px left, half covered by both renderers.
+  -- 520×520 destination with radius 260, shifted 100 px left. The cap's radius is inset by 0.5 px so
+  -- its AA ramp stays inside the destination, which leaves this pixel just under half covered.
   let circleCap : Scene := #[.image 0 ⟨0, 0, 1, 1⟩ ⟨-100, 0, 520, 520⟩ 260 1]
   check (pxAt (Vulkan.rasterizeScene vw vh 0 atlas hugeRadius #[img1]).1 vw 0 0 == (0, 0, 0, 0))
     "a huge radius leaves the corner transparent"

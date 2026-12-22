@@ -28,10 +28,11 @@ def spinnerArcPaths (phase : Nat) : List (List (Int × Int)) :=
     ((80.0 + 56.0 * Float.cos a).toInt64.toInt, (80.0 + 56.0 * Float.sin a).toInt64.toInt)
   [pts]
 
-/-- Symmetric 12-gon circle outline (`r = 58`, centered at `(80, 80)`). -/
+/-- Symmetric 24-gon circle outline (`r = 58`, centered at `(80, 80)`). -/
 def circleOutlinePath : List (Int × Int) :=
-  [(80, 22), (109, 30), (130, 51), (138, 80), (130, 109), (109, 130),
-   (80, 138), (51, 130), (30, 109), (22, 80), (30, 51), (51, 30), (80, 22)]
+  (List.range 25).map fun i =>
+    let a := Float.ofNat i * (2.0 * 3.141592653589793 / 24.0)
+    ((80.0 + 58.0 * Float.cos a).round.toInt64.toInt, (80.0 + 58.0 * Float.sin a).round.toInt64.toInt)
 
 /-- Canonical `[0..160]` vector stroke paths for every `LeanUI.Kit` icon name. -/
 def iconPaths (name : String) : List (List (Int × Int)) :=

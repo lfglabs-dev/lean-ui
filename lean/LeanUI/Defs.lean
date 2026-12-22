@@ -139,13 +139,16 @@ structure DmabufImage where
 
 /-- An image drawn by `Prim.image`: premultiplied RGBA8 `rgba` (rows of `width * 4` bytes), and/or
     a premultiplied `dmabuf` the GPU path imports without a copy (the CPU path needs `rgba`).
-    `generation` changes whenever the content does, so renderers upload or import only new frames. -/
+    `generation` changes whenever the content does, so renderers upload or import only new frames.
+    `dirtyRects` lists the rectangles (in image texels) whose content changed since the last upload:
+    empty means the whole image is new, so the GPU uploads every row. -/
 structure RasterImage where
   width : Nat
   height : Nat
   rgba : ByteArray
   generation : Nat := 0
   dmabuf : Option DmabufImage := none
+  dirtyRects : Array Rect := #[]
   deriving Inhabited
 
 namespace RasterImage

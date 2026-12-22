@@ -248,7 +248,37 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: lfglabs-dev/turbo-lean/.github/actions/install-cache-client@8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
+        env:
+          CAS_CLIENT_REV: 8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
+        run: |
+          set -euo pipefail
+          # Do not restore actions/cache key lean-cache-client-v1-*: a Nix-linked
+          # binary saved from an older lean.ci image restores as "cannot execute:
+          # required file not found" and the composite action treats that hit as final.
+          OUT="$RUNNER_TEMP/lean-cache-client/$CAS_CLIENT_REV"
+          mkdir -p "$OUT"
+          SRC="$RUNNER_TEMP/turbo-lean-cas-src"
+          rm -rf "$SRC"
+          git init -q "$SRC"
+          git -C "$SRC" fetch --depth 1 https://github.com/lfglabs-dev/turbo-lean.git "$CAS_CLIENT_REV"
+          git -C "$SRC" checkout -q FETCH_HEAD
+          export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$PATH"
+          unset TURBO_LEAN_BIN LEAN_PATH LEAN_SYSROOT
+          ELAN_TOOLCHAIN=$(tr -d '[:space:]' < "$SRC/lean/lean-toolchain")
+          elan toolchain install "$ELAN_TOOLCHAIN"
+          compiler=$(elan which lean)
+          "$compiler" --version
+          export TURBO_LEAN_BIN="$compiler"
+          export PATH="$(dirname "$compiler"):$PATH"
+          (cd "$SRC/lean" && LEAN_NUM_THREADS=2 lake build LeanSys)
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          (cd "$SRC" && cargo build --release --locked --jobs 2 --bin turbo-lean)
+          install -m 755 "$SRC/target/release/turbo-lean" "$OUT/turbo-lean"
+          "$OUT/turbo-lean" cache scope --help >/dev/null
+          echo "binary=$OUT/turbo-lean" >> "$GITHUB_OUTPUT"
 
       - name: Pull Lean module cache (read-only)
         env:
@@ -616,7 +646,37 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: lfglabs-dev/turbo-lean/.github/actions/install-cache-client@8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
+        env:
+          CAS_CLIENT_REV: 8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
+        run: |
+          set -euo pipefail
+          # Do not restore actions/cache key lean-cache-client-v1-*: a Nix-linked
+          # binary saved from an older lean.ci image restores as "cannot execute:
+          # required file not found" and the composite action treats that hit as final.
+          OUT="$RUNNER_TEMP/lean-cache-client/$CAS_CLIENT_REV"
+          mkdir -p "$OUT"
+          SRC="$RUNNER_TEMP/turbo-lean-cas-src"
+          rm -rf "$SRC"
+          git init -q "$SRC"
+          git -C "$SRC" fetch --depth 1 https://github.com/lfglabs-dev/turbo-lean.git "$CAS_CLIENT_REV"
+          git -C "$SRC" checkout -q FETCH_HEAD
+          export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$PATH"
+          unset TURBO_LEAN_BIN LEAN_PATH LEAN_SYSROOT
+          ELAN_TOOLCHAIN=$(tr -d '[:space:]' < "$SRC/lean/lean-toolchain")
+          elan toolchain install "$ELAN_TOOLCHAIN"
+          compiler=$(elan which lean)
+          "$compiler" --version
+          export TURBO_LEAN_BIN="$compiler"
+          export PATH="$(dirname "$compiler"):$PATH"
+          (cd "$SRC/lean" && LEAN_NUM_THREADS=2 lake build LeanSys)
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          (cd "$SRC" && cargo build --release --locked --jobs 2 --bin turbo-lean)
+          install -m 755 "$SRC/target/release/turbo-lean" "$OUT/turbo-lean"
+          "$OUT/turbo-lean" cache scope --help >/dev/null
+          echo "binary=$OUT/turbo-lean" >> "$GITHUB_OUTPUT"
 
       - name: Pull Lean module cache (read-only)
         env:

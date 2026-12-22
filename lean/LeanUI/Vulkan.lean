@@ -309,6 +309,9 @@ def sdfRoundedRect16 (r : Rect) (radii : CornerRadii) (px py : Int) : Int :=
   let mx16 : Nat := if qx16 > 0 then qx16.toNat else 0
   let my16 : Nat := if qy16 > 0 then qy16.toNat else 0
   let isCircleCap : Bool := rad ≤ 1 || rawRad > maxR || (rw == rh && rawRad ≥ maxR)
+  -- Circle caps inset the radius by 0.5 px (8 in 1/16 px) so the 1 px AA ramp sits inside `r`.
+  -- Straight rectangles (`rad = 0`) stay razor-sharp: `radEff16` is `rad16`.
+  let radEff16 : Int := if isCircleCap && rad ≥ 2 then rad16 - 8 else rad16
   let outLen16 : Int :=
     if max mx16 my16 ≥ rad * 16 + 16 then
       (max mx16 my16 : Int)
@@ -319,7 +322,7 @@ def sdfRoundedRect16 (r : Rect) (radii : CornerRadii) (px py : Int) : Int :=
       let sy := my16 * my16
       (isqrt (isqrt (sx * sx + sy * sy)) : Int)
   let inMax16 : Int := min (max qx16 qy16) 0
-  inMax16 + outLen16 - rad16
+  inMax16 + outLen16 - radEff16
 
 /-- Alpha-over blend of `src = (sr, sg, sb, sa)` onto `(dr, dg, db, da)` in `[0..255]`,
 matching Skia 8-bit premultiplied compositing. -/
@@ -407,9 +410,9 @@ private def applyRoundedClips (vw vh : Nat) (saved painted : ByteArray) (region 
             |>.set! (idx + 3) (mixC (painted.get! (idx + 3)) (saved.get! (idx + 3)))
   return out
 
-/-- Draw `img`'s texels `src` (see `RasterImage.sourceRect`) into `dst`, nearest-sampled at pixel
-    centres and rounded by `radii`, with the same coverage and premultiplied blend as `kind = 5` in
-    `scene_sdf.glsl`, so CPU and GPU frames agree. -/
+/-- Draw `img`'s texels `src` (see `RasterImage.sourceRect`) into `dst`, clamped-to-`src` bilinear at
+    pixel centres and rounded by `radii`, with the same coverage and premultiplied blend as `kind = 5`
+    in `scene_sdf.glsl`, so CPU and GPU frames agree within 1 LSB. -/
 private def drawImage (vw vh : Nat) (fb : ByteArray) (curClip dst : Rect) (radii : CornerRadii)
     (img : RasterImage) (src : Rect) : ByteArray := Id.run do
   let mut out := fb
@@ -421,12 +424,25 @@ private def drawImage (vw vh : Nat) (fb : ByteArray) (curClip dst : Rect) (radii
   let dh := dst.h.toNat
   let (tl, tr, br, bl) := radii
   let margin : Int := (max (max tl tr) (max br bl) : Nat) + 1
+  -- A circle cap insets the radius by 0.5px, so the first and last rows are on the AA ramp.
+  -- The straight-edge shortcut (full coverage once one axis is past the corner) would paint them
+  -- opaque, which `sdRoundedBox16` does not.
+  let capR := min (dw / 2) (dh / 2)
+  let circleCap := (tl > capR || (dw == dh && tl ≥ capR)) && min tl capR ≥ 2
+  -- Fixed-point sample position (1/256 texel) for pixel offset `d` of `dstSize` over `n` texels,
+  -- clamped so both taps stay inside the source: `i0` and `i1` are in `[0, n - 1]`.
+  let sampleAxis (d n dstSize : Nat) : Nat × Nat × Nat :=
+    let raw := ((2 * d + 1) * n * 128) / dstSize
+    let u256 := min ((n - 1) * 256) (raw - min raw 128)
+    let i0 := u256 / 256
+    (i0, min (n - 1) (i0 + 1), u256 % 256)
   for py in [y0.toNat : y1.toNat] do
     let dy := ((py : Int) - dst.y).toNat
-    let ty := src.y.toNat + min (sh - 1) (((2 * dy + 1) * sh) / (2 * dh))
+    let (iy0, iy1, fy) := sampleAxis dy sh dh
     let rowStraight := (py : Int) ≥ dst.y + margin && (py : Int) < dst.bottom - margin
     for px in [x0.toNat : x1.toNat] do
-      let full := rowStraight || ((px : Int) ≥ dst.x + margin && (px : Int) < dst.right - margin)
+      let full := !circleCap &&
+        (rowStraight || ((px : Int) ≥ dst.x + margin && (px : Int) < dst.right - margin))
       let cov : Nat :=
         if full then 255
         else
@@ -434,13 +450,25 @@ private def drawImage (vw vh : Nat) (fb : ByteArray) (curClip dst : Rect) (radii
           if d16 ≥ 8 then 0 else if d16 ≤ -8 then 255 else ((8 - d16).toNat * 255) / 16
       if cov > 0 then
         let dx := ((px : Int) - dst.x).toNat
-        let tx := src.x.toNat + min (sw - 1) (((2 * dx + 1) * sw) / (2 * dw))
-        let t := (ty * img.width + tx) * 4
+        let (ix0, ix1, fx) := sampleAxis dx sw dw
+        let baseX := src.x.toNat
+        let baseY := src.y.toNat
+        let texelAt (tx ty : Nat) : Nat := ((ty + baseY) * img.width + (tx + baseX)) * 4
+        let t00 := texelAt ix0 iy0
+        let t10 := texelAt ix1 iy0
+        let t01 := texelAt ix0 iy1
+        let t11 := texelAt ix1 iy1
+        let w00 := (256 - fx) * (256 - fy)
+        let w10 := fx * (256 - fy)
+        let w01 := (256 - fx) * fy
+        let w11 := fx * fy
+        let chan (k : Nat) : UInt8 :=
+          ((img.rgba.get! (t00 + k)).toNat * w00 + (img.rgba.get! (t10 + k)).toNat * w10 +
+            (img.rgba.get! (t01 + k)).toNat * w01 + (img.rgba.get! (t11 + k)).toNat * w11) / 65536 |>.toUInt8
         let idx := (py * vw + px) * 4
         let (nr, ng, nb, na) :=
           blendOverPremul (out.get! idx) (out.get! (idx + 1)) (out.get! (idx + 2)) (out.get! (idx + 3))
-            (img.rgba.get! t) (img.rgba.get! (t + 1)) (img.rgba.get! (t + 2)) (img.rgba.get! (t + 3))
-            cov.toUInt8
+            (chan 0) (chan 1) (chan 2) (chan 3) cov.toUInt8
         out := out.set! idx nr |>.set! (idx + 1) ng |>.set! (idx + 2) nb |>.set! (idx + 3) na
   return out
 

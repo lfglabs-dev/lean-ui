@@ -125,6 +125,10 @@ structure ScrollPhysics where
   coasting : Bool := false
   isTouchpad : Bool := true
   brakeCaptured : Bool := false
+  /-- Touchpad scroll gain, in hundredths (`165` = the historical `1.65×`). -/
+  touchpadGainNum : Nat := 165
+  /-- Discrete mouse-wheel scroll gain, in hundredths (`350` = the historical `3.5×`). -/
+  wheelGainNum : Nat := 350
   deriving Repr, Inhabited
 
 namespace ScrollPhysics
@@ -177,12 +181,13 @@ def setOffsetSub (sp : ScrollPhysics) (limitSub offSub : SubPx) : ScrollPhysics 
     coasting := false
     brakeCaptured := false }
 
-/-- Touchpad scale (`1.65x = 165/100`) vs discrete mouse wheel scale (`3.5x = 350/100`), zeroing
-`remSub` at top/bottom limits so reversing direction never incurs dead-travel lag, and recording
-same-direction active coasting momentum for multi-flick compounding (`Orb` `WpeShell`). -/
+/-- Touchpad scale (`touchpadGainNum / 100`, `165` = `1.65×`) vs discrete mouse wheel scale
+(`wheelGainNum / 100`, `350` = `3.5×`), zeroing `remSub` at top/bottom limits so reversing direction
+never incurs dead-travel lag, and recording same-direction active coasting momentum for multi-flick
+compounding (`Orb` `WpeShell`). -/
 def applyScrollDelta (sp : ScrollPhysics) (dySub : Int) (nowMs : Nat) (isTouchpad : Bool := true) :
     ScrollPhysics :=
-  let multNum : Int := if isTouchpad then 165 else 350
+  let multNum : Int := Int.ofNat (if isTouchpad then sp.touchpadGainNum else sp.wheelGainNum)
   let scaledSub : Int := (dySub * multNum) / 100
   let limSub : Int := Int.ofNat (sp.limitPx * subPerPx)
   let rawSub : Int := Int.ofNat sp.offsetPx * (subPerPx : Int) + sp.remSub + scaledSub
