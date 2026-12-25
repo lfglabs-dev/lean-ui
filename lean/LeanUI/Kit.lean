@@ -7,6 +7,7 @@ import LeanUI.Kit.Toolbar
 import LeanUI.Kit.SidebarTree
 import LeanUI.Kit.Media
 import LeanUI.Kit.AppShell
+import LeanUI.Kit.ShellController
 /-!
 # LeanUI.Kit ("OrbKit") — Opinionated Verified Desktop Application Framework on top of LeanUI
 
@@ -22,4 +23,6 @@ Re-exports all `LeanUI.Kit.*` modules:
 - `LeanUI.Kit.SidebarTree`: Frosted `220px` sidebar with curved rails, spinners, pills & inline rename.
 - `LeanUI.Kit.Media`: 2-tier LRU `ImageBank`, directional prefetch, and `VirtualMasonryGrid`.
 - `LeanUI.Kit.AppShell`: Resizable `160..420px` shell, `1.65x`/`3.5x` scroll physics, and scene composer.
+- `LeanUI.Kit.ShellController`: Overlay hit-mask, monotonic shell clock, and zero-idle frames
+  (`ShellControllerSpec.lean`).
 -/

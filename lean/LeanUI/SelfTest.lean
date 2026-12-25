@@ -14,6 +14,7 @@ import LeanUI.Kit.CommandPalette
 import LeanUI.Kit.ContextMenu
 import LeanUI.Kit.Shaper
 import LeanUI.Kit.Media
+import LeanUI.Kit.ShellController
 /-!
 # LeanUI.SelfTest — headless `Prim.image` and DMA-BUF import self-test (`lean-ui-selftest`)
 
@@ -1067,6 +1068,67 @@ def sheetBoxDownscaleSelfTest : IO Unit := do
     throw (IO.userError s!"sheet box downscale: cell pixel rgba=({r},{g},{b},{a}), expected 128±1 and alpha 255")
   IO.println "lean-ui self-test: ImageTierBank.put 2× box downscale of a checkerboard is 128"
 
+/-- Wave R2: monotonic shell clock, palette-first overlay mask, unpaired-release swallow,
+Escape priority with preedit safety, divider grab/release, ghost-thumb removal, and a
+quiescent shell that requests no frame. -/
+def shellControllerSelfTest : IO Unit := do
+  let s0 : Kit.ShellController.ShellControllerState := { lastClockMs := 500 }
+  let (s1, now1) := s0.stepClock 420
+  let (s2, now2) := s1.stepClock 640
+  let modal : Kit.ShellController.ShellControllerState := { modalOpen := true }
+  let (modalDown, modalTgt) := modal.routePointerDown false true
+  let (modalUp, modalUpTgt) := modalDown.routePointerUp
+  let menu : Kit.ShellController.ShellControllerState :=
+    { contextMenuOpen := true, paletteOpen := true, modalOpen := true }
+  -- Palette is topmost: Escape clears it before the context menu, then the modal.
+  let (palEsc, palTgt) := menu.routeKey true true false
+  let (menuEsc, menuTgt) := palEsc.routeKey true true false
+  let (modEsc, modTgt) := menuEsc.routeKey true true false
+  let trapped := (menu.routeKey true false false).2
+  let (preeditSt, preeditTgt) := menu.routeKey true true true
+  let (releaseSt, releaseTgt) := menu.routeKey false true false
+  let wheelStacked := menu.routeWheel
+  let menuOnly : Kit.ShellController.ShellControllerState := { contextMenuOpen := true }
+  let wheelMenu := menuOnly.routeWheel
+  let (dismissed, dismissTgt) := menuOnly.routePointerDown false true
+  let (afterRelease, unpairedTgt) := dismissed.routePointerUp
+  let (grab, grabTgt) := ({} : Kit.ShellController.ShellControllerState).routePointerDown false true
+  let moveTgt := grab.routePointerMove
+  let (released, upTgt) := grab.routePointerUp
+  let opened := ({ activeDividerDrag := true } : Kit.ShellController.ShellControllerState).openPalette
+  let sp : Kit.AppShell.ScrollPhysics := { coasting := false }
+  let sb : Kit.AppShell.OverlayScrollbarState := {}
+  let idle := Kit.ShellController.needsFrameFromShell sp sb 0 false false false false false false
+  let sbFaded : Kit.AppShell.OverlayScrollbarState := { lastScrollMs := some 0, pointerNearRight := false }
+  let removal := Kit.ShellController.needsFrameFromShell sp sbFaded 930 false true false false false false
+  let settled := Kit.ShellController.needsFrameFromShell sp sbFaded 930 false false false false false false
+  unless now1 == 500 && s1.lastClockMs == 500 && now2 == 640 && s2.lastClockMs == 640 &&
+      modalTgt == .swallowed && modalDown.modalOpen && !modalDown.activeDividerDrag &&
+      modalDown.swallowNextPointerUp &&
+      modalUpTgt == .swallowed && !modalUp.swallowNextPointerUp && modalUp.modalOpen &&
+      palTgt == .swallowed && !palEsc.paletteOpen && palEsc.contextMenuOpen && palEsc.modalOpen &&
+      menuTgt == .swallowed && !menuEsc.contextMenuOpen && menuEsc.modalOpen && !menuEsc.paletteOpen &&
+      modTgt == .swallowed && !modEsc.modalOpen &&
+      trapped == .overlay &&
+      preeditTgt == .overlay && preeditSt.paletteOpen && preeditSt.contextMenuOpen && preeditSt.modalOpen &&
+      releaseTgt == .overlay && releaseSt == menu &&
+      wheelStacked == .overlay &&
+      wheelMenu == .swallowed &&
+      dismissTgt == .swallowed && dismissed.swallowNextPointerUp && !dismissed.contextMenuOpen &&
+      unpairedTgt == .swallowed && !afterRelease.swallowNextPointerUp &&
+      grabTgt == .divider && grab.activeDividerDrag &&
+      moveTgt == .divider &&
+      upTgt == .divider && !released.activeDividerDrag &&
+      opened.paletteOpen && !opened.activeDividerDrag &&
+      idle == false &&
+      removal == true &&
+      settled == false &&
+      Kit.ShellController.needsAnimationTick false false false false == false &&
+      Kit.ShellController.needsFrame false false false == false &&
+      Kit.ShellController.needsFrame false false true == true do
+    throw (IO.userError "Wave R2 ShellController monotonic clock, overlay mask, Escape priority, divider grab, or zero-idle check failed")
+  IO.println "lean-ui self-test: Wave R2 ShellController monotonic clock, palette-first focus trap, unpaired release, preedit Escape, ghost-thumb removal, and zero-idle frame"
+
 end LeanUI.SelfTest
 
 def main : IO UInt32 := do
@@ -1097,6 +1159,7 @@ def main : IO UInt32 := do
     LeanUI.WebView.selfTest
     LeanUI.SelfTest.imageTextureSelfTest
     LeanUI.SelfTest.sheetBoxDownscaleSelfTest
+    LeanUI.SelfTest.shellControllerSelfTest
     IO.println "lean-ui self-test: ok"
     return 0
   catch e =>
