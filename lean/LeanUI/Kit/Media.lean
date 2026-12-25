@@ -70,6 +70,10 @@ structure ImageTierBank where
   tick : Nat := 0
   nextGeneration : Nat := 1
   entries : Array ImageSlotEntry := #[]
+  /-- Cells rewritten since the sheet was last materialized; cleared once `toSheetRasterImage` consumes them. -/
+  pendingDirty : Array Rect := #[]
+  /-- `true` once the sheet has been materialized, so later updates upload only `pendingDirty`. -/
+  sheetUploaded : Bool := false
   deriving Inhabited
 
 namespace ImageTierBank
@@ -91,7 +95,7 @@ def create (capacity : Nat := 64) (packSheet : Bool := true) (cellSizePx : Nat :
     sheetRgba := bytes }
 
 /-- Blit/downsample `src` into cell `slot` of `sheetRgba` (leaving a `2px` border inside the cell),
-returning `(updatedSheetRgba, subRectInSheet)`. -/
+returning `(updatedSheetRgba, subRectInSheet)`. A 1:1 fit copies each row with `ByteArray.copySlice`. -/
 private def blitIntoSheetCell (bank : ImageTierBank) (slot : Nat) (src : RasterImage) :
     ByteArray × Rect := Id.run do
   if !bank.packSheet || !src.hasPixels || bank.sheetWidth == 0 || bank.sheetHeight == 0 then
@@ -114,19 +118,27 @@ private def blitIntoSheetCell (bank : ImageTierBank) (slot : Nat) (src : RasterI
   let oy := row * bank.cellSizePx + pad
   let mut sheet := bank.sheetRgba
   let sw := bank.sheetWidth
-  for dy in [:dh] do
-    let sy := min (src.height - 1) (((2 * dy + 1) * src.height) / (2 * dh))
-    let dstRowOff := ((oy + dy) * sw + ox) * 4
-    let srcRowOff := (sy * src.width) * 4
-    for dx in [:dw] do
-      let sx := min (src.width - 1) (((2 * dx + 1) * src.width) / (2 * dw))
-      let sIdx := srcRowOff + sx * 4
-      let dIdx := dstRowOff + dx * 4
-      if sIdx + 4 ≤ src.rgba.size && dIdx + 4 ≤ sheet.size then
-        sheet := sheet.set! dIdx (src.rgba.get! sIdx)
-        sheet := sheet.set! (dIdx + 1) (src.rgba.get! (sIdx + 1))
-        sheet := sheet.set! (dIdx + 2) (src.rgba.get! (sIdx + 2))
-        sheet := sheet.set! (dIdx + 3) (src.rgba.get! (sIdx + 3))
+  if src.width == dw && src.height == dh then
+    -- 1:1: one row copy per scanline, no per-pixel `set!`.
+    for dy in [:dh] do
+      let dstOff := ((oy + dy) * sw + ox) * 4
+      let srcOff := (dy * src.width) * 4
+      if srcOff + dw * 4 ≤ src.rgba.size && dstOff + dw * 4 ≤ sheet.size then
+        sheet := src.rgba.copySlice srcOff sheet dstOff (dw * 4)
+  else
+    for dy in [:dh] do
+      let sy := min (src.height - 1) (((2 * dy + 1) * src.height) / (2 * dh))
+      let dstRowOff := ((oy + dy) * sw + ox) * 4
+      let srcRowOff := (sy * src.width) * 4
+      for dx in [:dw] do
+        let sx := min (src.width - 1) (((2 * dx + 1) * src.width) / (2 * dw))
+        let sIdx := srcRowOff + sx * 4
+        let dIdx := dstRowOff + dx * 4
+        if sIdx + 4 ≤ src.rgba.size && dIdx + 4 ≤ sheet.size then
+          sheet := sheet.set! dIdx (src.rgba.get! sIdx)
+          sheet := sheet.set! (dIdx + 1) (src.rgba.get! (sIdx + 1))
+          sheet := sheet.set! (dIdx + 2) (src.rgba.get! (sIdx + 2))
+          sheet := sheet.set! (dIdx + 3) (src.rgba.get! (sIdx + 3))
   return (sheet, ⟨(ox : Int), (oy : Int), (dw : Int), (dh : Int)⟩)
 
 /-- Lookup an entry by `key` without mutating LRU order. -/
@@ -161,30 +173,26 @@ def touch (bank : ImageTierBank) (key : String) : ImageTierBank :=
     let e := bank.entries[idx]!
     { bank with tick := t, entries := bank.entries.set! idx { e with lastUsedTick := t } }
 
-/-- Insert or replace `key` with `rawImg`, packing into the Slot-0 Thumbnail Sheet when `packSheet = true`,
-and evicting the least-recently-used slot atomically when at capacity. -/
-def put (bank : ImageTierBank) (key : String) (rawImg : RasterImage) : ImageTierBank × Nat :=
+/-- Place `rawImg` at `key` without bumping the generation: one sheet blit and one dirty cell.
+`put` and `putBatch` own the generation counter. -/
+private def place (bank : ImageTierBank) (key : String) (rawImg : RasterImage) :
+    ImageTierBank × Nat :=
   let t := bank.tick + 1
-  let gen := bank.nextGeneration
-  let tagged : RasterImage := { rawImg with generation := gen }
+  let tagged : RasterImage := { rawImg with generation := bank.nextGeneration }
+  let commit (sheet : ByteArray) (sRect : Rect) (entries : Array ImageSlotEntry) (slot : Nat) :=
+    let dirty :=
+      if bank.sheetUploaded && sRect.w > 0 && sRect.h > 0 then bank.pendingDirty.push sRect
+      else #[]
+    ({ bank with sheetRgba := sheet, tick := t, pendingDirty := dirty, entries := entries }, slot)
   if let some idx := bank.entries.findIdx? (·.key == key) then
     let e := bank.entries[idx]!
     let (sheet', sRect) := bank.blitIntoSheetCell e.slot tagged
-    let updated : ImageSlotEntry := { e with image := tagged, sheetRect := sRect, lastUsedTick := t }
-    ({ bank with
-        sheetRgba := sheet'
-        tick := t
-        nextGeneration := gen + 1
-        entries := bank.entries.set! idx updated }, e.slot)
+    commit sheet' sRect (bank.entries.set! idx { e with image := tagged, sheetRect := sRect, lastUsedTick := t }) e.slot
   else if bank.entries.size < bank.capacity then
     let slot := bank.entries.size
     let (sheet', sRect) := bank.blitIntoSheetCell slot tagged
     let fresh : ImageSlotEntry := { key, slot, image := tagged, sheetRect := sRect, lastUsedTick := t }
-    ({ bank with
-        sheetRgba := sheet'
-        tick := t
-        nextGeneration := gen + 1
-        entries := bank.entries.push fresh }, slot)
+    commit sheet' sRect (bank.entries.push fresh) slot
   else
     let victimIdx : Nat := Id.run do
       let mut bestIdx := 0
@@ -198,13 +206,28 @@ def put (bank : ImageTierBank) (key : String) (rawImg : RasterImage) : ImageTier
     let reusedSlot := bank.entries[victimIdx]!.slot
     let (sheet', sRect) := bank.blitIntoSheetCell reusedSlot tagged
     let fresh : ImageSlotEntry := { key, slot := reusedSlot, image := tagged, sheetRect := sRect, lastUsedTick := t }
-    ({ bank with
-        sheetRgba := sheet'
-        tick := t
-        nextGeneration := gen + 1
-        entries := bank.entries.set! victimIdx fresh }, reusedSlot)
+    commit sheet' sRect (bank.entries.set! victimIdx fresh) reusedSlot
 
-/-- Materialize the packed Slot-0 Thumbnail Sheet `RasterImage`. -/
+/-- Insert or replace `key` with `rawImg`, packing into the Slot-0 Thumbnail Sheet when `packSheet = true`,
+and evicting the least-recently-used slot atomically when at capacity. -/
+def put (bank : ImageTierBank) (key : String) (rawImg : RasterImage) : ImageTierBank × Nat :=
+  let (b, slot) := bank.place key rawImg
+  ({ b with nextGeneration := bank.nextGeneration + 1 }, slot)
+
+/-- Insert or replace every `(key, image)` with one generation bump, recording every rewritten cell in
+`pendingDirty` so the GPU uploads only those rectangles. -/
+def putBatch (bank : ImageTierBank) (items : Array (String × RasterImage)) : ImageTierBank := Id.run do
+  if items.isEmpty then return bank
+  let mut b := bank
+  for (key, img) in items do
+    let (b', _) := b.place key img
+    b := b'
+  let gen := bank.nextGeneration
+  let entries := b.entries.map fun e => { e with image := { e.image with generation := gen } }
+  return { b with entries := entries, nextGeneration := gen + 1 }
+
+/-- Materialize the packed Slot-0 Thumbnail Sheet `RasterImage`, attaching the dirty cells so the GPU
+uploads only those rectangles (empty on the first materialization, which uploads the whole sheet). -/
 def toSheetRasterImage (bank : ImageTierBank) : RasterImage :=
   if !bank.packSheet || bank.entries.isEmpty then
     { width := 0, height := 0, rgba := ByteArray.empty, generation := 0 }
@@ -212,7 +235,12 @@ def toSheetRasterImage (bank : ImageTierBank) : RasterImage :=
     { width := bank.sheetWidth
       height := bank.sheetHeight
       rgba := bank.sheetRgba
-      generation := max 1 (bank.nextGeneration - 1) }
+      generation := max 1 (bank.nextGeneration - 1)
+      dirtyRects := if bank.sheetUploaded then bank.pendingDirty else #[] }
+
+/-- Drop the dirty cells `toSheetRasterImage` just handed to the GPU, so the next update starts fresh. -/
+def clearDirty (bank : ImageTierBank) : ImageTierBank :=
+  { bank with pendingDirty := #[], sheetUploaded := true }
 
 end ImageTierBank
 
@@ -240,27 +268,39 @@ def putThumb (b : TwoTierImageBank) (key : String) (img : RasterImage) : TwoTier
   let (thumbs', slot) := b.thumbs.put key img
   ({ b with thumbs := thumbs' }, slot)
 
+/-- Insert every thumbnail with one sheet update and one generation bump (`ImageTierBank.putBatch`). -/
+def putThumbsBatch (b : TwoTierImageBank) (items : Array (String × RasterImage)) : TwoTierImageBank :=
+  { b with thumbs := b.thumbs.putBatch items }
+
 def putViewer (b : TwoTierImageBank) (key : String) (img : RasterImage) : TwoTierImageBank × Nat :=
   let (viewers', slot) := b.viewers.put key img
   ({ b with viewers := viewers' }, slot)
 
-/-- Build the 1-element `ImageStore` (`#[slot0Image]`) for `LeanUI.Runtime` / `Vulkan`:
+/-- Build the 1-element `ImageStore` (`#[slot0Image]`) for `LeanUI.Runtime` / `Vulkan`, and the bank
+with its sheet dirty rects consumed:
 - When `activeViewerKey? = some k` and `k` is in `viewers` (or falls back to `thumbs`), binds that
   photo at `ImageStore[0]` (offsetting `generation` by `0x100000` so Vulkan immediately re-uploads
   on grid ↔ Lightbox transitions).
 - Otherwise binds the packed Slot-0 Thumbnail Sheet so every visible grid tile renders on GPU! -/
-def toImageStore (b : TwoTierImageBank) (activeViewerKey? : Option String := none) : ImageStore :=
+def takeImageStore (b : TwoTierImageBank) (activeViewerKey? : Option String := none) :
+    ImageStore × TwoTierImageBank :=
   match activeViewerKey? with
   | some k =>
     match b.viewers.peekImage? k with
-    | some vImg => #[{ vImg with generation := vImg.generation + 0x100000 }]
+    | some vImg => (#[ { vImg with generation := vImg.generation + 0x100000 } ], b)
     | none =>
       match b.thumbs.peekImage? k with
-      | some tImg => #[{ tImg with generation := tImg.generation + 0x200000 }]
-      | none => #[b.thumbs.toSheetRasterImage]
+      | some tImg => (#[ { tImg with generation := tImg.generation + 0x200000 } ], b)
+      | none => (#[b.thumbs.toSheetRasterImage], { b with thumbs := b.thumbs.clearDirty })
   | none =>
     let sheet := b.thumbs.toSheetRasterImage
-    if sheet.width == 0 then #[] else #[sheet]
+    if sheet.width == 0 then (#[], b)
+    else (#[sheet], { b with thumbs := b.thumbs.clearDirty })
+
+/-- The `ImageStore` half of `takeImageStore`. Existing callers (`folio-photos`, `GoldenDemo`)
+only need the store and ignore the bank with its dirty rects consumed. -/
+def toImageStore (b : TwoTierImageBank) (activeViewerKey? : Option String := none) : ImageStore :=
+  (b.takeImageStore activeViewerKey?).1
 
 end TwoTierImageBank
 

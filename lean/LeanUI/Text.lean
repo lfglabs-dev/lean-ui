@@ -263,13 +263,14 @@ def maxIconRasterDim : Nat := 1022
   let bh := min bw (max 1 (if h == 0 then bw else h))
   (bw, bh)
 
-/-- Supersampled round-cap/round-join SVG strokes, shared by desktop chrome icons.
+/-- Analytic round-cap/round-join SVG strokes, shared by desktop chrome icons.
 The source view box is 16px; path coordinates are tenths of a logical pixel.
 `strokeTenths` is the stroke radius in tenths of a view unit (55 → the historical
 5.5-unit radius); edge routing and decision outlines pass a thinner radius so their
 rendered stroke matches the 2px widget border weight instead of stretching with the raster.
 `rasterHeight` bounds vertical rasterisation to the widget's actual visible height while
-keeping the 160-unit view box scaled by `size` (1:1 aspect ratio). -/
+keeping the 160-unit view box scaled by `size` (1:1 aspect ratio). Coverage is the exact
+distance from the pixel centre to the nearest segment, one pixel wide. -/
 def rasterizeIconReference (paths : List (List (Int × Int))) (size : Nat)
     (strokeTenths : Nat := 55) (rasterHeight : Nat := size) : RasterizedGlyph := Id.run do
   let h := min size rasterHeight
@@ -277,46 +278,34 @@ def rasterizeIconReference (paths : List (List (Int × Int))) (size : Nat)
     return { width := size, height := h, bearingX := 0, bearingY := 0,
              format := 1, isColor := false, pixels := ByteArray.empty }
   let radius := strokeTenths.toFloat / 10
-  let r2 := radius * radius
-  let cull := radius + 0.5
+  let pixelWidth := 160.0 / size.toFloat
+  let cull := radius + pixelWidth
   let segments := (paths.flatMap fun ps => ps.zip (ps.drop 1)).map fun ((ax, ay), (bx, by_)) =>
     let dx := (bx - ax).toFloat
     let dy := (by_ - ay).toFloat
     (ax.toFloat, ay.toFloat, dx, dy, dx * dx + dy * dy,
-      (min ay by_).toFloat - cull, (max ay by_).toFloat + cull,
-      (min ax bx).toFloat - cull, (max ax bx).toFloat + cull)
+      (min ay by_).toFloat - cull, (max ay by_).toFloat + cull)
   let zeroRow := AtlasPageBuffer.zeroBytes size
   let mut pixels := ByteArray.emptyWithCapacity (size * h)
   for y in [0:h] do
-    -- Exclude segments outside this scanline's expanded interval before running
-    -- the 16 sample tests.
-    let lo := y.toFloat * 160 / size.toFloat
-    let hi := (y + 1).toFloat * 160 / size.toFloat
-    let active := segments.filter fun (_, _, _, _, _, ymin, ymax, _, _) => ymin ≤ hi && ymax ≥ lo
+    -- Exclude segments outside this scanline's expanded interval before the distance test.
+    let cy := (y.toFloat + 0.5) * pixelWidth
+    let active := segments.filter fun (_, _, _, _, _, ymin, ymax) => ymin ≤ cy && ymax ≥ cy
     if active.isEmpty then
       pixels := pixels ++ zeroRow
     else
       for x in [0:size] do
-        let xlo := x.toFloat * 160 / size.toFloat
-        let xhi := (x + 1).toFloat * 160 / size.toFloat
-        let activeX := active.filter fun (_, _, _, _, _, _, _, xmin, xmax) => xmin ≤ xhi && xmax ≥ xlo
-        if activeX.isEmpty then
-          pixels := pixels.push 0
-        else
-          let mut coverage := 0
-          for sy in [0:4] do
-            for sx in [0:4] do
-              let px := (x.toFloat + (sx.toFloat + 0.5) / 4) * 160 / size.toFloat
-              let py := (y.toFloat + (sy.toFloat + 0.5) / 4) * 160 / size.toFloat
-              let hit := activeX.any fun (ax, ay, dx, dy, len, _, _, _, _) =>
-                let vx := px - ax
-                let vy := py - ay
-                let t := if len == 0 then 0 else max 0 (min 1 ((vx * dx + vy * dy) / len))
-                let ex := vx - t * dx
-                let ey := vy - t * dy
-                ex * ex + ey * ey <= r2
-              if hit then coverage := coverage + 1
-          pixels := pixels.push ((coverage * 255 + 8) / 16).toUInt8
+        let cx := (x.toFloat + 0.5) * pixelWidth
+        let mut best := 1e300
+        for (ax, ay, dx, dy, len, _, _) in active do
+          let vx := cx - ax
+          let vy := cy - ay
+          let t := if len == 0 then 0 else max 0 (min 1 ((vx * dx + vy * dy) / len))
+          let ex := vx - t * dx
+          let ey := vy - t * dy
+          best := min best (ex * ex + ey * ey)
+        let cov := max 0.0 (min 1.0 (0.5 + (radius - best.sqrt) / pixelWidth))
+        pixels := pixels.push (cov * 255.0).round.toUInt8
   return { width := size, height := h, bearingX := 0, bearingY := 0,
            format := 1, isColor := false, pixels := pixels }
 

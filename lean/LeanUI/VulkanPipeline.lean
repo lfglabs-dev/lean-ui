@@ -1231,31 +1231,67 @@ private def recordImageSync (dev : VkDeviceCtx) (p : VkInstancedPipeline) (cb fe
     oldLayout VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
   let rowBytes := img.width * 4
   let stripMaxH := max 1 (stag.size / rowBytes)
-  let mut y := 0
-  while y < img.height do
-    -- `stag` is shared: copies already recorded in `cb` (the glyph atlas's, or the previous strip)
-    -- still read it, so run them before overwriting it.
-    let _ ← callRes dev.fns.endCommandBuffer cb
-    let sr ← submitAndWaitSync dev cb fence
-    -- `cb` is recording again whatever happened, as `recordInstancedScene`'s error path expects.
-    let _ ← callRes dev.fns.resetCommandBuffer cb 0
-    withArena fun a => do
-      let bi ← a.write encCommandBufferBeginInfo
-      let _ ← callRes dev.fns.beginCommandBuffer cb bi.toUInt64
-    if sr != VK_SUCCESS then return (out, .error s!"image upload flush failed ({sr})")
-    let sh := min stripMaxH (img.height - y)
-    LeanUI.FFI.vkCopyRect stag.mappedPtr stag.size.toUSize img.rgba (y * rowBytes).toUSize
-      rowBytes.toUSize rowBytes.toUSize sh.toUSize
-    withArena fun a => do
-      let reg ← a.write (encBufferImageCopy2 0 0 0 y img.width.toUInt32 sh.toUInt32)
-      let info ← a.write (encCopyBufferToImageInfo2 stag.buffer out.imageTex.image VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 1 reg)
-      callVoid dev.fns.cmdCopyBufferToImage2 cb info.toUInt64
-    y := y + sh
+  -- A fresh or resized texture uploads every row; an existing one uploads only `dirtyRects`.
+  let subUpload := out.imageReady && out.imageTex.width == img.width && out.imageTex.height == img.height &&
+    !out.imageImported && !img.dirtyRects.isEmpty
+  let mut uploaded : Nat := 0
+  if subUpload then
+    for r in img.dirtyRects do
+      let x0 := max 0 r.x
+      let y0 := max 0 r.y
+      let x1 := min (img.width : Int) r.right
+      let y1 := min (img.height : Int) r.bottom
+      if x1 > x0 && y1 > y0 then
+        let rx := x0.toNat
+        let rw := (x1 - x0).toNat
+        let mut ry := y0.toNat
+        let ry1 := y1.toNat
+        while ry < ry1 do
+          -- `stag` is shared: copies already recorded in `cb` still read it, so run them first.
+          let _ ← callRes dev.fns.endCommandBuffer cb
+          let sr ← submitAndWaitSync dev cb fence
+          let _ ← callRes dev.fns.resetCommandBuffer cb 0
+          withArena fun a => do
+            let bi ← a.write encCommandBufferBeginInfo
+            let _ ← callRes dev.fns.beginCommandBuffer cb bi.toUInt64
+          if sr != VK_SUCCESS then return (out, .error s!"image upload flush failed ({sr})")
+          let sh := min stripMaxH (ry1 - ry)
+          LeanUI.FFI.vkCopyRect stag.mappedPtr stag.size.toUSize img.rgba ((ry * img.width + rx) * 4).toUSize
+            rowBytes.toUSize (rw * 4).toUSize sh.toUSize
+          withArena fun a => do
+            -- Staging holds packed rows of `rw` texels, so the buffer row length is `rw`.
+            let reg ← a.write (encBufferImageCopy2 0 0 rx ry rw.toUInt32 sh.toUInt32 rw.toUInt32)
+            let info ← a.write (encCopyBufferToImageInfo2 stag.buffer out.imageTex.image VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 1 reg)
+            callVoid dev.fns.cmdCopyBufferToImage2 cb info.toUInt64
+          uploaded := uploaded + rw * sh * 4
+          ry := ry + sh
+  else
+    let mut y := 0
+    while y < img.height do
+      -- `stag` is shared: copies already recorded in `cb` (the glyph atlas's, or the previous strip)
+      -- still read it, so run them before overwriting it.
+      let _ ← callRes dev.fns.endCommandBuffer cb
+      let sr ← submitAndWaitSync dev cb fence
+      -- `cb` is recording again whatever happened, as `recordInstancedScene`'s error path expects.
+      let _ ← callRes dev.fns.resetCommandBuffer cb 0
+      withArena fun a => do
+        let bi ← a.write encCommandBufferBeginInfo
+        let _ ← callRes dev.fns.beginCommandBuffer cb bi.toUInt64
+      if sr != VK_SUCCESS then return (out, .error s!"image upload flush failed ({sr})")
+      let sh := min stripMaxH (img.height - y)
+      LeanUI.FFI.vkCopyRect stag.mappedPtr stag.size.toUSize img.rgba (y * rowBytes).toUSize
+        rowBytes.toUSize rowBytes.toUSize sh.toUSize
+      withArena fun a => do
+        let reg ← a.write (encBufferImageCopy2 0 0 0 y img.width.toUInt32 sh.toUInt32)
+        let info ← a.write (encCopyBufferToImageInfo2 stag.buffer out.imageTex.image VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 1 reg)
+        callVoid dev.fns.cmdCopyBufferToImage2 cb info.toUInt64
+      y := y + sh
+    uploaded := img.width * img.height * 4
   cmdTransitionImage dev cb out.imageTex.image
     VK_PIPELINE_STAGE_2_TRANSFER_BIT VK_ACCESS_2_TRANSFER_WRITE_BIT
     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT VK_ACCESS_2_SHADER_READ_BIT
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-  return ({ out with imageReady := true, imageGen := some img.generation }, .ok (img.width * img.height * 4))
+  return ({ out with imageReady := true, imageGen := some img.generation }, .ok uploaded)
 
 /-- Record the 6-pass separable exact uint32 compute box blur (`[σ-1, σ-1, σ]`, H+V) on `blurP0`/`blurP1`.
 Input MUST be in `blurP0` (`GENERAL`); output ALWAYS lands in `blurP0` (`GENERAL`). -/
