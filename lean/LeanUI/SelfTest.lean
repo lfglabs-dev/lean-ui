@@ -14,6 +14,7 @@ import LeanUI.Kit.CommandPalette
 import LeanUI.Kit.ContextMenu
 import LeanUI.Kit.Shaper
 import LeanUI.Kit.Media
+import LeanUI.Kit.ShellController
 /-!
 # LeanUI.SelfTest — headless `Prim.image` and DMA-BUF import self-test (`lean-ui-selftest`)
 
@@ -1067,6 +1068,43 @@ def sheetBoxDownscaleSelfTest : IO Unit := do
     throw (IO.userError s!"sheet box downscale: cell pixel rgba=({r},{g},{b},{a}), expected 128±1 and alpha 255")
   IO.println "lean-ui self-test: ImageTierBank.put 2× box downscale of a checkerboard is 128"
 
+/-- Wave R2: monotonic shell clock, overlay hit-masking, Escape dismiss priority,
+divider grab/release, and a quiescent shell that requests no frame. -/
+def shellControllerSelfTest : IO Unit := do
+  let s0 : Kit.ShellController.ShellControllerState := { lastClockMs := 500 }
+  let (s1, now1) := s0.stepClock 420
+  let (s2, now2) := s1.stepClock 640
+  let modal : Kit.ShellController.ShellControllerState := { modalOpen := true }
+  let (modalDown, modalTgt) := modal.routePointerDown false true
+  let menu : Kit.ShellController.ShellControllerState :=
+    { contextMenuOpen := true, paletteOpen := true, modalOpen := true }
+  let (menuEsc, menuTgt) := menu.routeKey true
+  let (palEsc, palTgt) := menuEsc.routeKey true
+  let (modEsc, modTgt) := palEsc.routeKey true
+  let trapped := (menu.routeKey false).2
+  let wheelMenu := menu.routeWheel
+  let (grab, grabTgt) := ({} : Kit.ShellController.ShellControllerState).routePointerDown false true
+  let moveTgt := grab.routePointerMove
+  let (released, upTgt) := grab.routePointerUp
+  let sp : Kit.AppShell.ScrollPhysics := {}
+  let sb : Kit.AppShell.OverlayScrollbarState := {}
+  let idle := Kit.ShellController.needsFrameFromShell sp sb 0 false false false false
+  unless now1 == 500 && s1.lastClockMs == 500 && now2 == 640 && s2.lastClockMs == 640 &&
+      modalTgt == .swallowed && modalDown.modalOpen && !modalDown.activeDividerDrag &&
+      menuTgt == .swallowed && !menuEsc.contextMenuOpen && menuEsc.paletteOpen && menuEsc.modalOpen &&
+      palTgt == .swallowed && !palEsc.paletteOpen && palEsc.modalOpen &&
+      modTgt == .swallowed && !modEsc.modalOpen &&
+      trapped == .overlay &&
+      wheelMenu == .swallowed &&
+      grabTgt == .divider && grab.activeDividerDrag &&
+      moveTgt == .divider &&
+      upTgt == .divider && !released.activeDividerDrag &&
+      idle == false &&
+      Kit.ShellController.needsAnimationTick false false false false == false &&
+      Kit.ShellController.needsFrame false false false == false do
+    throw (IO.userError "Wave R2 ShellController monotonic clock, overlay mask, Escape priority, divider grab, or zero-idle check failed")
+  IO.println "lean-ui self-test: Wave R2 ShellController monotonic clock, overlay focus trap, Escape priority, divider grab, and zero-idle frame"
+
 end LeanUI.SelfTest
 
 def main : IO UInt32 := do
@@ -1097,6 +1135,7 @@ def main : IO UInt32 := do
     LeanUI.WebView.selfTest
     LeanUI.SelfTest.imageTextureSelfTest
     LeanUI.SelfTest.sheetBoxDownscaleSelfTest
+    LeanUI.SelfTest.shellControllerSelfTest
     IO.println "lean-ui self-test: ok"
     return 0
   catch e =>
