@@ -13,6 +13,7 @@ import LeanUI.Kit.SidebarTree
 import LeanUI.Kit.CommandPalette
 import LeanUI.Kit.ContextMenu
 import LeanUI.Kit.Shaper
+import LeanUI.Kit.Media
 /-!
 # LeanUI.SelfTest — headless `Prim.image` and DMA-BUF import self-test (`lean-ui-selftest`)
 
@@ -1036,6 +1037,36 @@ def wave11WebViewRecoveryWindowStopsSelfTest : IO Unit := do
     throw (IO.userError "Kit ScrollPhysics / OverlayScrollbarState checks failed")
   IO.println "lean-ui self-test: Wave 11 WebView crash recovery/autoscroll, shared ImeCaret, windowed O(N) shaped stops, CommandPalette paging & auto-hide scrollbar"
 
+/-- `ImageTierBank.put` box-downscales a 504×504 1px checkerboard into a 256px cell
+(252×252 inner, exact 2×). Each destination pixel averages a 2×2 black/white block to 128.
+A nearest-texel blit yields 0 or 255 and fails this check. -/
+def sheetBoxDownscaleSelfTest : IO Unit := do
+  let w := 504
+  let h := 504
+  let mut px := ByteArray.emptyWithCapacity (w * h * 4)
+  for y in [:h] do
+    for x in [:w] do
+      let c : UInt8 := if (x + y) % 2 == 0 then 0 else 255
+      px := px.push c |>.push c |>.push c |>.push 255
+  let img : RasterImage := { width := w, height := h, rgba := px, generation := 1 }
+  let (bank, _) :=
+    (Kit.Media.ImageTierBank.create 8 (packSheet := true) (cellSizePx := 256)).put "checker" img
+  let some entry := bank.peekEntry? "checker"
+    | throw (IO.userError "sheet box downscale: put did not retain the checkerboard")
+  unless entry.sheetRect.w == 252 && entry.sheetRect.h == 252 do
+    throw (IO.userError s!"sheet box downscale: expected 252×252 inner, got {entry.sheetRect.w}×{entry.sheetRect.h}")
+  let sx := entry.sheetRect.x.toNat
+  let sy := entry.sheetRect.y.toNat
+  let i := (sy * bank.sheetWidth + sx) * 4
+  let r := (bank.sheetRgba.get! i).toNat
+  let g := (bank.sheetRgba.get! (i + 1)).toNat
+  let b := (bank.sheetRgba.get! (i + 2)).toNat
+  let a := (bank.sheetRgba.get! (i + 3)).toNat
+  let near128 (v : Nat) : Bool := v ≥ 127 && v ≤ 129
+  unless near128 r && near128 g && near128 b && a == 255 do
+    throw (IO.userError s!"sheet box downscale: cell pixel rgba=({r},{g},{b},{a}), expected 128±1 and alpha 255")
+  IO.println "lean-ui self-test: ImageTierBank.put 2× box downscale of a checkerboard is 128"
+
 end LeanUI.SelfTest
 
 def main : IO UInt32 := do
@@ -1065,6 +1096,7 @@ def main : IO UInt32 := do
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest
     LeanUI.SelfTest.imageTextureSelfTest
+    LeanUI.SelfTest.sheetBoxDownscaleSelfTest
     IO.println "lean-ui self-test: ok"
     return 0
   catch e =>

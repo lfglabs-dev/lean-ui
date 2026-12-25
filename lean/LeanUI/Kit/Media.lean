@@ -94,8 +94,28 @@ def create (capacity : Nat := 64) (packSheet : Bool := true) (cellSizePx : Nat :
     sheetHeight := sh
     sheetRgba := bytes }
 
+end ImageTierBank
+
+/-- Rounded average of a premultiplied channel: `(sum + count / 2) / count`, or `0` when `count = 0`. -/
+def boxAvgChannel (sum count : Nat) : Nat :=
+  if count == 0 then 0 else (sum + count / 2) / count
+
+/-- Source footprint `[s0, s1)` of destination pixel `d` when scaling `srcDim` into `dstDim`.
+`s1` is at least `s0 + 1` and, when `0 < dstDim` and `d < dstDim`, stays inside `srcDim`. -/
+def footprintRange (d srcDim dstDim : Nat) : Nat × Nat :=
+  if dstDim == 0 then (0, 0)
+  else
+    let s0 := d * srcDim / dstDim
+    let s1raw := (d + 1) * srcDim / dstDim
+    (s0, max (s0 + 1) s1raw)
+
+namespace ImageTierBank
+
 /-- Blit/downsample `src` into cell `slot` of `sheetRgba` (leaving a `2px` border inside the cell),
-returning `(updatedSheetRgba, subRectInSheet)`. A 1:1 fit copies each row with `ByteArray.copySlice`. -/
+returning `(updatedSheetRgba, subRectInSheet)`. A 1:1 fit copies each row with `ByteArray.copySlice`.
+Any other fit averages the premultiplied RGBA box of `footprintRange`. That box filter removes
+aliasing at downscale ratios ≥ 2×, where every destination pixel covers at least a 2×2 source
+block; milder downscales still average their footprint but do not fully band-limit. -/
 private def blitIntoSheetCell (bank : ImageTierBank) (slot : Nat) (src : RasterImage) :
     ByteArray × Rect := Id.run do
   if !bank.packSheet || !src.hasPixels || bank.sheetWidth == 0 || bank.sheetHeight == 0 then
@@ -127,18 +147,30 @@ private def blitIntoSheetCell (bank : ImageTierBank) (slot : Nat) (src : RasterI
         sheet := src.rgba.copySlice srcOff sheet dstOff (dw * 4)
   else
     for dy in [:dh] do
-      let sy := min (src.height - 1) (((2 * dy + 1) * src.height) / (2 * dh))
+      let (sy0, sy1) := footprintRange dy src.height dh
       let dstRowOff := ((oy + dy) * sw + ox) * 4
-      let srcRowOff := (sy * src.width) * 4
       for dx in [:dw] do
-        let sx := min (src.width - 1) (((2 * dx + 1) * src.width) / (2 * dw))
-        let sIdx := srcRowOff + sx * 4
+        let (sx0, sx1) := footprintRange dx src.width dw
+        let mut sumR : Nat := 0
+        let mut sumG : Nat := 0
+        let mut sumB : Nat := 0
+        let mut sumA : Nat := 0
+        let mut count : Nat := 0
+        for sy in [sy0:sy1] do
+          for sx in [sx0:sx1] do
+            let sIdx := (sy * src.width + sx) * 4
+            if sIdx + 4 ≤ src.rgba.size then
+              sumR := sumR + (src.rgba.get! sIdx).toNat
+              sumG := sumG + (src.rgba.get! (sIdx + 1)).toNat
+              sumB := sumB + (src.rgba.get! (sIdx + 2)).toNat
+              sumA := sumA + (src.rgba.get! (sIdx + 3)).toNat
+              count := count + 1
         let dIdx := dstRowOff + dx * 4
-        if sIdx + 4 ≤ src.rgba.size && dIdx + 4 ≤ sheet.size then
-          sheet := sheet.set! dIdx (src.rgba.get! sIdx)
-          sheet := sheet.set! (dIdx + 1) (src.rgba.get! (sIdx + 1))
-          sheet := sheet.set! (dIdx + 2) (src.rgba.get! (sIdx + 2))
-          sheet := sheet.set! (dIdx + 3) (src.rgba.get! (sIdx + 3))
+        if count > 0 && dIdx + 4 ≤ sheet.size then
+          sheet := sheet.set! dIdx (UInt8.ofNat (boxAvgChannel sumR count))
+          sheet := sheet.set! (dIdx + 1) (UInt8.ofNat (boxAvgChannel sumG count))
+          sheet := sheet.set! (dIdx + 2) (UInt8.ofNat (boxAvgChannel sumB count))
+          sheet := sheet.set! (dIdx + 3) (UInt8.ofNat (boxAvgChannel sumA count))
   return (sheet, ⟨(ox : Int), (oy : Int), (dw : Int), (dh : Int)⟩)
 
 /-- Lookup an entry by `key` without mutating LRU order. -/
@@ -303,6 +335,78 @@ def toImageStore (b : TwoTierImageBank) (activeViewerKey? : Option String := non
   (b.takeImageStore activeViewerKey?).1
 
 end TwoTierImageBank
+
+/-! ## Shared `VirtualGrid` / `VirtualList` window helpers -/
+
+/-- Smallest index `i` with `bottoms[i] ≥ topY`, or `bottoms.size` when every bottom sits above `topY`.
+`bottoms` must be nondecreasing. `Array.getD` / `Array.size` are O(1), so the search is O(log N)
+and Fuji and Folio share one first-visible search. -/
+def firstVisibleByBottom (bottoms : Array Int) (topY : Int) : Nat :=
+  let rec go (fuel lo hi : Nat) : Nat :=
+    match fuel with
+    | 0 => lo
+    | fuel + 1 =>
+      if lo < hi then
+        let mid := (lo + hi) / 2
+        if bottoms.getD mid 0 >= topY then go fuel lo mid
+        else go fuel (mid + 1) hi
+      else lo
+  go (bottoms.size + 1) 0 bottoms.size
+
+/-- Direction-weighted look window `(lookTop, lookBot)` around `[scrollPx, scrollPx + viewH]`.
+Scrolling up spends `leadPx` above the viewport and `trailPx` below it; scrolling down swaps them. -/
+def directionalPrefetchWindow (scrollPx viewH : Int) (scrollingUp : Bool)
+    (leadPx : Int := 520) (trailPx : Int := 140) : Int × Int :=
+  if scrollingUp then (scrollPx - leadPx, scrollPx + viewH + trailPx)
+  else (scrollPx - trailPx, scrollPx + viewH + leadPx)
+
+/-- Visible row slice `[first, last)` whose prefix span meets `[scrollPx - overscan, scrollPx + viewH + overscan)`.
+`prefixSums` is nondecreasing: one entry per row start plus the total height (`size = rowCount + 1`).
+Row `i` spans `[prefixSums[i], prefixSums[i+1])` and meets `[winTop, winBot)` iff
+`prefixSums[i+1] > winTop` and `prefixSums[i] < winBot`. The first index is therefore
+`k - 1`, where `k` is the least prefix **strictly above** `winTop` — searching from index 0
+for `prefixSums[i] > winTop` skips row 0 whenever `prefixSums[0] = winTop`.
+An empty window (`winBot ≤ winTop`), including a zero-height view parked mid-row, is `(0, 0)`.
+Indexing `Array` keeps each probe O(1), so the two searches are O(log N). -/
+def visibleRowRange (prefixSums : Array Nat) (scrollPx viewH overscanPx : Nat) : Nat × Nat :=
+  let winTop := scrollPx - min scrollPx overscanPx
+  let winBot := scrollPx + viewH + overscanPx
+  if prefixSums.size ≤ 1 || winBot ≤ winTop then (0, 0)
+  else
+    let n := prefixSums.size - 1
+    -- smallest `i ∈ [0, n]` with `ps[i] ≥ winBot`, or `n` when every prefix is `< winBot`
+    let last := firstPast (prefixSums.size + 1) prefixSums 0 n (winBot - 1)
+    -- smallest `k ∈ [1, n+1]` with `ps[k] > winTop` (`ps` past the end is `0`, so `k = n+1` when none)
+    let k := firstPast (prefixSums.size + 1) prefixSums 1 (n + 1) winTop
+    let first := min last (k - 1)
+    (first, last)
+where
+  firstPast (fuel : Nat) (ps : Array Nat) (lo hi bound : Nat) : Nat :=
+    match fuel with
+    | 0 => lo
+    | fuel + 1 =>
+      if lo < hi then
+        let mid := (lo + hi) / 2
+        if ps.getD mid 0 <= bound then firstPast fuel ps (mid + 1) hi bound
+        else firstPast fuel ps lo mid bound
+      else lo
+
+/-- Row whose half-open prefix span contains `yPx`, or `none` when `yPx` is before the first
+prefix or at/past the last one. `prefixSums` is nondecreasing. `Array.getD` keeps the search O(log N). -/
+def hitRowAtY (prefixSums : Array Nat) (yPx : Nat) : Option Nat :=
+  if prefixSums.size ≤ 1 || yPx < prefixSums.getD 0 0 ||
+      yPx >= prefixSums.getD (prefixSums.size - 1) 0 then none
+  else
+    some (go (prefixSums.size + 1) prefixSums yPx 0 (prefixSums.size - 1))
+where
+  go (fuel : Nat) (ps : Array Nat) (y lo hi : Nat) : Nat :=
+    match fuel with
+    | 0 => lo
+    | fuel + 1 =>
+      if lo + 1 < hi then
+        let mid := (lo + hi) / 2
+        if ps.getD mid 0 <= y then go fuel ps y mid hi else go fuel ps y lo mid
+      else lo
 
 /-- Compute directional neighbor prefetch keys around visible index slice `[firstVis..lastVis]`. -/
 def directionalPrefetchKeys (keys : Array String) (isLoaded : String → Bool)
