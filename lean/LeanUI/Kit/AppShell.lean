@@ -319,6 +319,21 @@ def onPointerButtonUp (sp : ScrollPhysics) (isPrimary : Bool) : ScrollPhysics ×
   let (nextCaptured, forwardUp) := stepKineticButtonUp sp.brakeCaptured isPrimary
   ({ sp with brakeCaptured := nextCaptured }, !forwardUp)
 
+/-- Zero the scroll offset, remainder, velocity and coast while keeping the configured device gains. -/
+def resetKeepingGain (sp : ScrollPhysics) : ScrollPhysics :=
+  { offsetPx := 0
+    limitPx := sp.limitPx
+    remSub := 0
+    velPxPerMs := 0.0
+    prevVelPxPerMs := 0.0
+    prevFlickMs := 0
+    lastEventMs := 0
+    coasting := false
+    isTouchpad := sp.isTouchpad
+    brakeCaptured := false
+    touchpadGainNum := sp.touchpadGainNum
+    wheelGainNum := sp.wheelGainNum }
+
 end ScrollPhysics
 
 /-! ## Auto-Hiding, Fade-Out & Gutter-Hover-Expanding Overlay Scrollbar (`Orb` `#2861` / `#2885` / `#2891`) -/
