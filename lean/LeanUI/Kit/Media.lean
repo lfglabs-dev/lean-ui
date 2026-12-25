@@ -366,16 +366,25 @@ def directionalPrefetchWindow (scrollPx viewH : Int) (scrollingUp : Bool)
   (xs[i]?).getD 0
 
 /-- Visible row slice `[first, last)` whose prefix span meets `[scrollPx - overscan, scrollPx + viewH + overscan)`.
-`prefixSums` has one entry per row start plus the total height (`length = rowCount + 1`). -/
+`prefixSums` has one entry per row start plus the total height (`length = rowCount + 1`).
+Row `i` spans `[prefixSums[i], prefixSums[i+1])` and meets `[winTop, winBot)` iff
+`prefixSums[i+1] > winTop` and `prefixSums[i] < winBot`. The first index is therefore
+`k - 1`, where `k` is the least prefix **strictly above** `winTop` — searching from index 0
+for `prefixSums[i] > winTop` skips row 0 whenever `prefixSums[0] = winTop`. -/
 @[reducible] def visibleRowRange (prefixSums : List Nat) (scrollPx viewH overscanPx : Nat) : Nat × Nat :=
   if prefixSums.length ≤ 1 then (0, 0)
   else
     let n := prefixSums.length - 1
     let winTop := scrollPx - min scrollPx overscanPx
     let winBot := scrollPx + viewH + overscanPx
-    let last := min n (firstPast (prefixSums.length + 1) prefixSums 0 (n + 1) (winBot - min winBot 1))
-    let first := min last (firstPast (prefixSums.length + 1) prefixSums 0 last winTop)
-    (first, last)
+    if winBot == 0 then (0, 0)
+    else
+      -- smallest `i ∈ [0, n]` with `ps[i] ≥ winBot`, or `n` when every prefix is `< winBot`
+      let last := firstPast (prefixSums.length + 1) prefixSums 0 n (winBot - 1)
+      -- smallest `k ∈ [1, n+1]` with `ps[k] > winTop` (`ps` past the end is `0`, so `k = n+1` when none)
+      let k := firstPast (prefixSums.length + 1) prefixSums 1 (n + 1) winTop
+      let first := min last (k - 1)
+      (first, last)
 where
   firstPast (fuel : Nat) (ps : List Nat) (lo hi bound : Nat) : Nat :=
     match fuel with

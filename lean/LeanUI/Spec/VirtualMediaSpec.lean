@@ -12,16 +12,21 @@ import LeanUI.Kit.AppShell
      picking one nearest texel, so packed thumbs do not shimmer.
   2. Fuji and Folio share one binary search for the first tile whose bottom meets the viewport,
      and a variable-height list locates the row under a content `y` from its prefix sums.
+     The visible-row window includes row `0` when the viewport starts on the first prefix, and is
+     empty when the window is empty or sits past the last row.
   3. Resetting scroll physics drops offset, remainder and coasting without reverting the
      configured touchpad and wheel gains to the historical defaults.
 - **Reachable positive trace**: `footprintRange 1 5 2 = (2, 5)` and `boxAvgChannel (3 * 40) 3 = 40`.
   `firstVisibleByBottom #[10, 30, 50] 30 = 1`. `hitRowAtY #[0, 10, 25] 10 = some 1`.
-  `resetKeepingGain` of a physics state with gains `200` / `400` keeps those gains.
+  `visibleRowRange [0, 10, 25, 40] 0 20 0 = (0, 2)` (rows 0 and 1; a window starting at prefix 0
+  does not skip row 0). `resetKeepingGain` of a physics state with gains `200` / `400` keeps those gains.
 - **Proved**:
   `footprintRange_in_bounds`, `boxAvgChannel_const`, `boxAvgChannel_le_255`,
-  `firstVisibleByBottom_sound`, `hitRowAtY_in_bounds_and_exact`, `resetKeepingGain_preserves_gains`.
+  `firstVisibleByBottom_sound`, `hitRowAtY_in_bounds_and_exact`,
+  `visibleRowRange_includes_row0_and_exact_slices`, `resetKeepingGain_preserves_gains`.
 - **Mutant-refuted**:
-  `mutant_firstVisible_off_by_one_skips_visible_tile`, `mutant_reset_drops_gain_to_165`.
+  `mutant_firstVisible_off_by_one_skips_visible_tile`, `mutant_visibleRowRange_skips_row0`,
+  `mutant_reset_drops_gain_to_165`.
 - **Unchecked / outside scope**: GPU upload of the packed sheet (`VulkanPipeline.recordImageSync`)
   and the apps that call these helpers. Pure Lean (`0` FFI).
 -/
@@ -94,6 +99,16 @@ theorem firstVisibleByBottom_sound :
   unfold sortedBottoms firstVisibleByBottom intAt
   decide
 
+theorem visibleRowRange_includes_row0_and_exact_slices :
+    let ps : List Nat := [0, 10, 25, 40]
+    visibleRowRange ps 0 20 0 = (0, 2) ∧
+    visibleRowRange ps 10 15 0 = (1, 2) ∧
+    visibleRowRange ps 25 15 0 = (2, 3) ∧
+    visibleRowRange ps 40 10 0 = (3, 3) ∧
+    visibleRowRange ps 0 0 0 = (0, 0) := by
+  unfold visibleRowRange visibleRowRange.firstPast natAt
+  decide
+
 theorem hitRowAtY_in_bounds_and_exact :
     let prefixSums : List Nat := [0, 10, 25, 40]
     (hitRowAtY prefixSums 0 = some 0 ∧ hitRowAtY prefixSums 9 = some 0) ∧
@@ -128,6 +143,38 @@ theorem mutant_firstVisible_off_by_one_skips_visible_tile :
     firstVisibleByBottom bottoms topY = 1 ∧
     firstVisibleByBottom bottoms topY ≠ buggy := by
   unfold sortedBottoms firstVisibleByBottom intAt
+  decide
+
+/-- Pre-fix slice start: smallest `i` with `prefixSums[i] > winTop` on `[0, last]`.
+`prefixSums[0] = winTop = 0` fails that test, so the search returns `1` and drops row 0. -/
+def mutantVisibleRowFirst (prefixSums : List Nat) (scrollPx viewH overscanPx : Nat) : Nat :=
+  if prefixSums.length ≤ 1 then 0
+  else
+    let n := prefixSums.length - 1
+    let winTop := scrollPx - min scrollPx overscanPx
+    let winBot := scrollPx + viewH + overscanPx
+    let last := min n (firstPast (prefixSums.length + 1) prefixSums 0 (n + 1) (winBot - min winBot 1))
+    min last (firstPast (prefixSums.length + 1) prefixSums 0 last winTop)
+where
+  firstPast (fuel : Nat) (ps : List Nat) (lo hi bound : Nat) : Nat :=
+    match fuel with
+    | 0 => lo
+    | fuel + 1 =>
+      if lo < hi then
+        let mid := (lo + hi) / 2
+        if natAt ps mid <= bound then firstPast fuel ps (mid + 1) hi bound
+        else firstPast fuel ps lo mid bound
+      else lo
+
+/-- The old `firstPast … 0 last winTop` formula returns `1` at `scrollPx = 0` on `[0, 10, 25, 40]`,
+skipping row 0, while the fixed range is `(0, 2)`. -/
+theorem mutant_visibleRowRange_skips_row0 :
+    let ps : List Nat := [0, 10, 25, 40]
+    mutantVisibleRowFirst ps 0 20 0 = 1 ∧
+    visibleRowRange ps 0 20 0 = (0, 2) ∧
+    (visibleRowRange ps 0 20 0).1 ≠ mutantVisibleRowFirst ps 0 20 0 := by
+  unfold mutantVisibleRowFirst mutantVisibleRowFirst.firstPast
+    visibleRowRange visibleRowRange.firstPast natAt
   decide
 
 /-- A reset that rebuilds `ScrollPhysics` from the offset alone restores the historical `165`
