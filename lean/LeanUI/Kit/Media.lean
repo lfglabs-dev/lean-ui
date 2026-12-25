@@ -113,7 +113,9 @@ namespace ImageTierBank
 
 /-- Blit/downsample `src` into cell `slot` of `sheetRgba` (leaving a `2px` border inside the cell),
 returning `(updatedSheetRgba, subRectInSheet)`. A 1:1 fit copies each row with `ByteArray.copySlice`.
-Downscales average the premultiplied RGBA box of `footprintRange` so packed thumbnails do not shimmer. -/
+Any other fit averages the premultiplied RGBA box of `footprintRange`. That box filter removes
+aliasing at downscale ratios ≥ 2×, where every destination pixel covers at least a 2×2 source
+block; milder downscales still average their footprint but do not fully band-limit. -/
 private def blitIntoSheetCell (bank : ImageTierBank) (slot : Nat) (src : RasterImage) :
     ByteArray × Rect := Id.run do
   if !bank.packSheet || !src.hasPixels || bank.sheetWidth == 0 || bank.sheetHeight == 0 then
@@ -143,7 +145,7 @@ private def blitIntoSheetCell (bank : ImageTierBank) (slot : Nat) (src : RasterI
       let srcOff := (dy * src.width) * 4
       if srcOff + dw * 4 ≤ src.rgba.size && dstOff + dw * 4 ≤ sheet.size then
         sheet := src.rgba.copySlice srcOff sheet dstOff (dw * 4)
-  else if src.width > dw || src.height > dh then
+  else
     for dy in [:dh] do
       let (sy0, sy1) := footprintRange dy src.height dh
       let dstRowOff := ((oy + dy) * sw + ox) * 4
@@ -336,23 +338,20 @@ end TwoTierImageBank
 
 /-! ## Shared `VirtualGrid` / `VirtualList` window helpers -/
 
-/-- `bottoms.get? i` as a list, so the binary search reduces without `Array.size`. -/
-@[reducible] def intAt (bottoms : List Int) (i : Nat) : Int :=
-  (bottoms[i]?).getD 0
-
-/-- Smallest index `i` with `bottoms[i] ≥ topY`, or `bottoms.length` when every bottom sits above `topY`.
-`O(log N)` on a nondecreasing bottom list, so Fuji and Folio share one first-visible search. -/
-def firstVisibleByBottom (bottoms : List Int) (topY : Int) : Nat :=
+/-- Smallest index `i` with `bottoms[i] ≥ topY`, or `bottoms.size` when every bottom sits above `topY`.
+`bottoms` must be nondecreasing. `Array.getD` / `Array.size` are O(1), so the search is O(log N)
+and Fuji and Folio share one first-visible search. -/
+def firstVisibleByBottom (bottoms : Array Int) (topY : Int) : Nat :=
   let rec go (fuel lo hi : Nat) : Nat :=
     match fuel with
     | 0 => lo
     | fuel + 1 =>
       if lo < hi then
         let mid := (lo + hi) / 2
-        if intAt bottoms mid >= topY then go fuel lo mid
+        if bottoms.getD mid 0 >= topY then go fuel lo mid
         else go fuel (mid + 1) hi
       else lo
-  go (bottoms.length + 1) 0 bottoms.length
+  go (bottoms.size + 1) 0 bottoms.size
 
 /-- Direction-weighted look window `(lookTop, lookBot)` around `[scrollPx, scrollPx + viewH]`.
 Scrolling up spends `leadPx` above the viewport and `trailPx` below it; scrolling down swaps them. -/
@@ -361,57 +360,52 @@ def directionalPrefetchWindow (scrollPx viewH : Int) (scrollingUp : Bool)
   if scrollingUp then (scrollPx - leadPx, scrollPx + viewH + trailPx)
   else (scrollPx - trailPx, scrollPx + viewH + leadPx)
 
-/-- `prefixSums[i]` as a list, `0` past the end. -/
-@[reducible] def natAt (xs : List Nat) (i : Nat) : Nat :=
-  (xs[i]?).getD 0
-
 /-- Visible row slice `[first, last)` whose prefix span meets `[scrollPx - overscan, scrollPx + viewH + overscan)`.
-`prefixSums` has one entry per row start plus the total height (`length = rowCount + 1`).
+`prefixSums` is nondecreasing: one entry per row start plus the total height (`size = rowCount + 1`).
 Row `i` spans `[prefixSums[i], prefixSums[i+1])` and meets `[winTop, winBot)` iff
 `prefixSums[i+1] > winTop` and `prefixSums[i] < winBot`. The first index is therefore
 `k - 1`, where `k` is the least prefix **strictly above** `winTop` — searching from index 0
-for `prefixSums[i] > winTop` skips row 0 whenever `prefixSums[0] = winTop`. -/
-@[reducible] def visibleRowRange (prefixSums : List Nat) (scrollPx viewH overscanPx : Nat) : Nat × Nat :=
-  if prefixSums.length ≤ 1 then (0, 0)
+for `prefixSums[i] > winTop` skips row 0 whenever `prefixSums[0] = winTop`.
+An empty window (`winBot ≤ winTop`), including a zero-height view parked mid-row, is `(0, 0)`.
+Indexing `Array` keeps each probe O(1), so the two searches are O(log N). -/
+def visibleRowRange (prefixSums : Array Nat) (scrollPx viewH overscanPx : Nat) : Nat × Nat :=
+  let winTop := scrollPx - min scrollPx overscanPx
+  let winBot := scrollPx + viewH + overscanPx
+  if prefixSums.size ≤ 1 || winBot ≤ winTop then (0, 0)
   else
-    let n := prefixSums.length - 1
-    let winTop := scrollPx - min scrollPx overscanPx
-    let winBot := scrollPx + viewH + overscanPx
-    if winBot == 0 then (0, 0)
-    else
-      -- smallest `i ∈ [0, n]` with `ps[i] ≥ winBot`, or `n` when every prefix is `< winBot`
-      let last := firstPast (prefixSums.length + 1) prefixSums 0 n (winBot - 1)
-      -- smallest `k ∈ [1, n+1]` with `ps[k] > winTop` (`ps` past the end is `0`, so `k = n+1` when none)
-      let k := firstPast (prefixSums.length + 1) prefixSums 1 (n + 1) winTop
-      let first := min last (k - 1)
-      (first, last)
+    let n := prefixSums.size - 1
+    -- smallest `i ∈ [0, n]` with `ps[i] ≥ winBot`, or `n` when every prefix is `< winBot`
+    let last := firstPast (prefixSums.size + 1) prefixSums 0 n (winBot - 1)
+    -- smallest `k ∈ [1, n+1]` with `ps[k] > winTop` (`ps` past the end is `0`, so `k = n+1` when none)
+    let k := firstPast (prefixSums.size + 1) prefixSums 1 (n + 1) winTop
+    let first := min last (k - 1)
+    (first, last)
 where
-  firstPast (fuel : Nat) (ps : List Nat) (lo hi bound : Nat) : Nat :=
+  firstPast (fuel : Nat) (ps : Array Nat) (lo hi bound : Nat) : Nat :=
     match fuel with
     | 0 => lo
     | fuel + 1 =>
       if lo < hi then
         let mid := (lo + hi) / 2
-        if natAt ps mid <= bound then firstPast fuel ps (mid + 1) hi bound
+        if ps.getD mid 0 <= bound then firstPast fuel ps (mid + 1) hi bound
         else firstPast fuel ps lo mid bound
       else lo
 
-/-- Row whose half-open prefix span contains `yPx`, or `none` when `yPx` is past the last row. -/
-@[reducible] def hitRowAtY (prefixSums : List Nat) (yPx : Nat) : Option Nat :=
-  if prefixSums.length ≤ 1 then none
+/-- Row whose half-open prefix span contains `yPx`, or `none` when `yPx` is before the first
+prefix or at/past the last one. `prefixSums` is nondecreasing. `Array.getD` keeps the search O(log N). -/
+def hitRowAtY (prefixSums : Array Nat) (yPx : Nat) : Option Nat :=
+  if prefixSums.size ≤ 1 || yPx < prefixSums.getD 0 0 ||
+      yPx >= prefixSums.getD (prefixSums.size - 1) 0 then none
   else
-    let n := prefixSums.length - 1
-    if yPx >= natAt prefixSums n then none
-    else
-      some (go (prefixSums.length + 1) prefixSums yPx 0 n)
+    some (go (prefixSums.size + 1) prefixSums yPx 0 (prefixSums.size - 1))
 where
-  go (fuel : Nat) (ps : List Nat) (y lo hi : Nat) : Nat :=
+  go (fuel : Nat) (ps : Array Nat) (y lo hi : Nat) : Nat :=
     match fuel with
     | 0 => lo
     | fuel + 1 =>
       if lo + 1 < hi then
         let mid := (lo + hi) / 2
-        if natAt ps mid <= y then go fuel ps y mid hi else go fuel ps y lo mid
+        if ps.getD mid 0 <= y then go fuel ps y mid hi else go fuel ps y lo mid
       else lo
 
 /-- Compute directional neighbor prefetch keys around visible index slice `[firstVis..lastVis]`. -/

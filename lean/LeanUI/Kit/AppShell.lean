@@ -319,20 +319,18 @@ def onPointerButtonUp (sp : ScrollPhysics) (isPrimary : Bool) : ScrollPhysics ×
   let (nextCaptured, forwardUp) := stepKineticButtonUp sp.brakeCaptured isPrimary
   ({ sp with brakeCaptured := nextCaptured }, !forwardUp)
 
-/-- Zero the scroll offset, remainder, velocity and coast while keeping the configured device gains. -/
+/-- Zero the scroll offset, remainder, velocity and coast while keeping every other field
+(`limitPx`, device kind, configured gains, and any field added later). -/
 def resetKeepingGain (sp : ScrollPhysics) : ScrollPhysics :=
-  { offsetPx := 0
-    limitPx := sp.limitPx
+  { sp with
+    offsetPx := 0
     remSub := 0
     velPxPerMs := 0.0
     prevVelPxPerMs := 0.0
     prevFlickMs := 0
     lastEventMs := 0
     coasting := false
-    isTouchpad := sp.isTouchpad
-    brakeCaptured := false
-    touchpadGainNum := sp.touchpadGainNum
-    wheelGainNum := sp.wheelGainNum }
+    brakeCaptured := false }
 
 end ScrollPhysics
 
