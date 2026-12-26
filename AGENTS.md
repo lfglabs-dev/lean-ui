@@ -22,6 +22,9 @@ With Nix: `nix develop`. Other distributions: install the packages listed in
 to Mesa lavapipe (`mesa-vulkan-drivers`), which the loader finds without `VK_ICD_FILENAMES`
 (the ICD file is `lvp_icd.json` or `lvp_icd.x86_64.json` depending on the Mesa version).
 
+On macOS: see the README's macOS section (Homebrew `freetype harfbuzz fontconfig pkgconf`, optional
+`molten-vk`; `scripts/build.sh` works unchanged).
+
 ## Build and test
 
 ```bash
@@ -95,7 +98,7 @@ lean/LeanUI/Spec/         16 proof shards (Layout, Damage, SceneDamage, Focus, A
                           StagePartition, MutantSuite, MutantSuiteV2)
 lean/Examples/            example apps, the scene registry, lean-ui-render and example-* mains
 lean/LeanUIDemo/          the reference desktop shell (orb-desktop-demo)
-c/                        7 C11 shims (at most 220 lines each) and their headers
+c/                        9 C11 shims (at most 220 lines each) and their headers
 shaders/                  GLSL; scripts/gen_leanui_shaders.py embeds the SPIR-V in lean/LeanUI/Shaders.lean
 webview-host/, nix/       optional WPE WebKit host and Nix packages
 scripts/                  setup, build, golden judge, benchmark, generators

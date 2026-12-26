@@ -491,7 +491,9 @@ def imageTextureSelfTest : IO Unit := do
     return { base with rgba := px }
   let maskAtlasDirty : Text.GlyphAtlasCache :=
     { maskAtlas 2 with pages := #[editedPage], gpuDirtyRects := #[(0, ⟨8, 8, 24, 16⟩)] }
-  if let .ok rb0 ← Vk.createOffscreenReadback false true then
+  let rbRes ← Vk.createOffscreenReadback false true
+  if let .error e := rbRes then IO.println s!"lean-ui self-test: offscreen Vulkan device unavailable: {e}"
+  if let .ok rb0 := rbRes then
     let rbRef ← IO.mkRef rb0
     try
       for (label, ac, sc, imgs) in [("frame", atlas, scene 1, #[img1]), ("new generation", atlas, scene 2, #[mkImage 64 48 2 60]),

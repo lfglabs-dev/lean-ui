@@ -55,6 +55,11 @@ allow = [
   "LeanUI.FFI=LeanUI.FFI.wvAcquireFrame=lean_ui_wv_acquire_frame",
   "LeanUI.FFI=LeanUI.FFI.wvReleaseFrame=lean_ui_wv_release_frame",
   "LeanUI.FFI=LeanUI.FFI.wvSetZeroCopy=lean_ui_wv_set_zero_copy",
+  "LeanUI.FFI=LeanUI.FFI.cocoaOpen=lean_ui_cocoa_open",
+  "LeanUI.FFI=LeanUI.FFI.cocoaPump=lean_ui_cocoa_pump",
+  "LeanUI.FFI=LeanUI.FFI.cocoaPresent=lean_ui_cocoa_present",
+  "LeanUI.FFI=LeanUI.FFI.cocoaSetLayer=lean_ui_cocoa_set_layer",
+  "LeanUI.FFI=LeanUI.FFI.cocoaClose=lean_ui_cocoa_close",
 ]
 
 # `turbo-lean pr-verify` rejects any `@[extern]` in a module it verifies, even one listed in

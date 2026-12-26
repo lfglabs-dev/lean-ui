@@ -147,19 +147,20 @@ on `(wlDisplay, wlSurface)`. Gracefully falls back to `cpuShm` with `fallbackRea
 missing library, unsupported WSI (e.g. compositor lacking `zwp_linux_dmabuf_v1`), software-only
 ICD (unless `lavapipe`), or `--no-gpu`. -/
 def initVulkanSurface (width height : Nat) (wlDisplay wlSurface : USize)
-    (cliMode : GpuModeRequest := .auto) (wlHasDmabuf : Bool := true) : IO VulkanContext := do
+    (cliMode : GpuModeRequest := .auto) (wlHasDmabuf : Bool := true) (metalLayer : USize := 0) :
+    IO VulkanContext := do
   let base ← initVulkan width height
   let mode ← resolveGpuMode cliMode
   if mode == .disabled then
     return { base with backend := .cpuShm, fallbackReason := some "GPU disabled via --no-gpu / ORB_LEANUI_GPU=0" }
-  if wlDisplay == 0 || wlSurface == 0 then
+  if metalLayer == 0 && (wlDisplay == 0 || wlSurface == 0) then
     return { base with backend := .cpuShm, fallbackReason := some "headless session (no Wayland surface)" }
   let allowSoftware := mode == .lavapipe
-  if !allowSoftware && !wlHasDmabuf then
+  if metalLayer == 0 && !allowSoftware && !wlHasDmabuf then
     return { base with backend := .cpuShm, fallbackReason := some "Wayland compositor lacks zwp_linux_dmabuf_v1; falling back to wl_shm" }
   let enableVal := (← IO.getEnv "ORB_LEANUI_VK_VALIDATION") == some "1"
   let wantInstanced := mode != .present
-  match ← Vk.createWsi wlDisplay wlSurface width height allowSoftware enableVal with
+  match ← Vk.createWsi wlDisplay wlSurface width height allowSoftware enableVal metalLayer with
   | .error reason =>
     return { base with backend := .cpuShm, fallbackReason := some reason }
   | .ok wsi =>

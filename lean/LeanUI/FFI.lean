@@ -205,4 +205,25 @@ opaque wvReleaseFrame (handle : USize) (id : UInt32) : IO Unit
 @[extern "lean_ui_wv_set_zero_copy"]
 opaque wvSetZeroCopy (handle : USize) (on : UInt32) : IO Unit
 
+/-- macOS: open a titled, resizable window of `w`x`h` points (main thread only). Returns `NSWindow*`. -/
+@[extern "lean_ui_cocoa_open"]
+opaque cocoaOpen (title : @& String) (w h : UInt32) : IO USize
+
+/-- macOS: wait up to `timeoutMs` (`0xffffffff` = forever) for events; returns the window header
+and raw event records (layout in `c/lean_ui.h`). -/
+@[extern "lean_ui_cocoa_pump"]
+opaque cocoaPump (window : USize) (timeoutMs : UInt32) : IO ByteArray
+
+/-- macOS: show `w`x`h` premultiplied RGBA8 pixels as the window content. -/
+@[extern "lean_ui_cocoa_present"]
+opaque cocoaPresent (window : USize) (fb : @& ByteArray) (w h : UInt32) : IO Unit
+
+/-- macOS: back the window content with a new `CAMetalLayer` (`metal`) or plain `CALayer`; returns it. -/
+@[extern "lean_ui_cocoa_set_layer"]
+opaque cocoaSetLayer (window : USize) (metal : Bool) : IO USize
+
+/-- macOS: close the window. -/
+@[extern "lean_ui_cocoa_close"]
+opaque cocoaClose (window : USize) : IO Unit
+
 end LeanUI.FFI

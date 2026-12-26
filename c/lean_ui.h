@@ -15,14 +15,26 @@
 #ifndef LEAN_UI_H
 #define LEAN_UI_H
 #include <lean/lean.h>
-#include <sys/syscall.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
 
 /* memfd_create(name, MFD_CLOEXEC) through the raw syscall: Lean's bundled link sysroot (an old
  * glibc) has no libc wrapper for it, so `ld.lld` reports `undefined symbol: memfd_create`. */
 static inline int lean_ui_memfd_cloexec(const char *name) {
   return (int)syscall(SYS_memfd_create, name, 1U /* MFD_CLOEXEC */);
 }
+#else
+#include <fcntl.h>
+#include <stdlib.h>
+/* No memfd outside Linux: an unlinked temporary file with FD_CLOEXEC stands in for it. */
+static inline int lean_ui_memfd_cloexec(const char *name) {
+  (void)name; char path[] = "/tmp/lean-ui-shm-XXXXXX";
+  int fd = mkstemp(path);
+  if (fd >= 0) { unlink(path); fcntl(fd, F_SETFD, FD_CLOEXEC); }
+  return fd;
+}
+#endif
 
 /* ---- lean_ui_wayland.c : libwayland-client + libxkbcommon ------------------------ */
 /* Threading: exactly one thread calls these. The shim reads with
@@ -80,6 +92,21 @@ lean_obj_res lean_ui_xkb_key(size_t state, uint32_t key, lean_obj_arg w);
 /* Shared-memory file of `size` bytes. Returns fd. pipe / read / write / close / mmap on
  * fds come from lean-sys (`LeanSys.Posix`), not from this shim. */
 lean_obj_res lean_ui_memfd(uint32_t size, lean_obj_arg w);
+
+/* ---- lean_ui_cocoa.c : macOS window (AppKit via the Objective-C runtime) ------------ */
+/* Main thread only. Elsewhere than macOS each call fails (close succeeds as a no-op). */
+/* Open a titled, resizable window of w x h points. Returns NSWindow*. */
+lean_obj_res lean_ui_cocoa_open(b_lean_obj_arg title, uint32_t w, uint32_t h, lean_obj_arg w_);
+/* Wait up to timeout_ms (0xffffffff = forever) for an event, then drain the queue. Returns
+ *   contentW contentH (points) scale120 isKey isVisible : u32
+ * then per event of the window: type flags keyCode button repeat ms phase momentumPhase
+ * precise : u32, x y dx dy : i32 (points * 64, y down from the content top), len:u32 + UTF-8. */
+lean_obj_res lean_ui_cocoa_pump(size_t window, uint32_t timeout_ms, lean_obj_arg w_);
+/* Show w x h premultiplied RGBA8 pixels (copied) as the window's content. */
+lean_obj_res lean_ui_cocoa_present(size_t window, b_lean_obj_arg fb, uint32_t w, uint32_t h, lean_obj_arg w_);
+/* Back the window's content view with a new CAMetalLayer (metal = 1) or plain CALayer. Returns it. */
+lean_obj_res lean_ui_cocoa_set_layer(size_t window, uint8_t metal, lean_obj_arg w_);
+lean_obj_res lean_ui_cocoa_close(size_t window, lean_obj_arg w_);
 
 /* ---- lean_ui_vulkan.c : libvulkan.so.1 through a generic call bridge -------------- */
 

@@ -9,7 +9,10 @@ package «lean-ui» where
   -- `libc_nonshared.a` ahead of the sysroot's and break `_start`. The system libraries need newer
   -- glibc symbols than that sysroot declares; they bind at run time against the system glibc, so
   -- `--allow-shlib-undefined` is needed at link time.
-  moreLinkArgs := #["-Wl,-L/usr/lib/x86_64-linux-gnu", "-Wl,-L/usr/lib/aarch64-linux-gnu", "-Wl,-L/usr/lib64", "-Wl,-L/usr/lib", "-Wl,--allow-shlib-undefined", "-lwayland-client", "-lxkbcommon", "-lfreetype", "-lharfbuzz", "-lfontconfig", "-ldl"]
+  -- macOS: no Wayland or xkbcommon; the text libraries come from Homebrew's prefix, and the Cocoa
+  -- shim needs AppKit. Lean's bundled lld has no SDK search path, so the Command Line Tools SDK is
+  -- named. turbo-lean's static config gate accepts this only as one line.
+  moreLinkArgs := if System.Platform.isOSX then #[if System.Platform.target.startsWith "aarch64" then "-L/opt/homebrew/lib" else "-L/usr/local/lib", "-lfreetype", "-lharfbuzz", "-lfontconfig", "-F/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/System/Library/Frameworks", "-L/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib", "-lobjc", "-framework", "AppKit", "-framework", "CoreGraphics", "-framework", "CoreFoundation"] else #["-Wl,-L/usr/lib/x86_64-linux-gnu", "-Wl,-L/usr/lib/aarch64-linux-gnu", "-Wl,-L/usr/lib64", "-Wl,-L/usr/lib", "-Wl,--allow-shlib-undefined", "-lwayland-client", "-lxkbcommon", "-lfreetype", "-lharfbuzz", "-lfontconfig", "-ldl"]
 
 @[default_target]
 lean_lib «LeanUI» where
@@ -25,7 +28,7 @@ lean_lib «LeanUISpec» where
 
 /-- Native Wayland + Vulkan + HarfBuzz/FreeType runtime library (links against `c/lean_ui_*.o`). -/
 lean_lib «LeanUIRuntime» where
-  roots := #[`LeanUI.FFI, `LeanUI.Json, `LeanUI.WebView, `LeanUI.Wayland, `LeanUI.Text, `LeanUI.Shaders, `LeanUI.VulkanStructs, `LeanUI.VulkanDevice, `LeanUI.VulkanSwapchain, `LeanUI.VulkanPipeline, `LeanUI.Vulkan, `LeanUI.Runtime, `LeanUI.Canary, `LeanUI.SelfTest, `LeanUI.Kit.Shaper, `LeanUI.Headless, `LeanUI.Kit.TokensMain, `LeanUI.Kit.GoldenDemo]
+  roots := #[`LeanUI.FFI, `LeanUI.Json, `LeanUI.WebView, `LeanUI.Wayland, `LeanUI.Cocoa, `LeanUI.Text, `LeanUI.Shaders, `LeanUI.VulkanStructs, `LeanUI.VulkanDevice, `LeanUI.VulkanSwapchain, `LeanUI.VulkanPipeline, `LeanUI.Vulkan, `LeanUI.Runtime, `LeanUI.Canary, `LeanUI.SelfTest, `LeanUI.Kit.Shaper, `LeanUI.Headless, `LeanUI.Live, `LeanUI.Kit.TokensMain, `LeanUI.Kit.GoldenDemo]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
@@ -52,13 +55,18 @@ extern_lib liblean_ui_c pkg := do
   let cc := (← IO.getEnv "LEAN_CC").getD "cc"
   let baseInc := #["-I", leanIncludeDir.toString, "-I", cDir.toString]
   let cFlags := #["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC"]
-  let wlO ← buildO (pkg.buildDir / "c" / "lean_ui_wayland.o") (← inputTextFile <| cDir / "lean_ui_wayland.c") baseInc cFlags cc
+  -- macOS has no Wayland: link a stub whose entry points all report it unavailable.
+  let wlSrc := if System.Platform.isOSX then "lean_ui_wayland_stub.c" else "lean_ui_wayland.c"
+  let wlO ← buildO (pkg.buildDir / "c" / "lean_ui_wayland.o") (← inputTextFile <| cDir / wlSrc) baseInc cFlags cc
   -- FreeType and HarfBuzz keep their headers in a subdirectory; LEANUI_TEXT_CFLAGS overrides
   -- the system locations (Nix store paths, a private sysroot).
   let textFlags : Array String :=
     match (← IO.getEnv "LEANUI_TEXT_CFLAGS") with
     | some f => ((f.splitOn " ").filter (· ≠ "")).toArray
-    | none => #["-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
+    | none => if System.Platform.isOSX then
+        #["-I/usr/local/include/freetype2", "-I/usr/local/include/harfbuzz", "-I/usr/local/include",
+          "-I/opt/homebrew/include/freetype2", "-I/opt/homebrew/include/harfbuzz", "-I/opt/homebrew/include"]
+      else #["-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
   let txO ← buildO (pkg.buildDir / "c" / "lean_ui_text.o") (← inputTextFile <| cDir / "lean_ui_text.c") (baseInc ++ textFlags) cFlags cc
   -- The CPU rasterizer helpers must round exactly like the shader: no fused multiply-add.
   let vkO ← buildO (pkg.buildDir / "c" / "lean_ui_vulkan.o") (← inputTextFile <| cDir / "lean_ui_vulkan.c") baseInc #["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-fPIC"] cc
@@ -66,7 +74,8 @@ extern_lib liblean_ui_c pkg := do
   let wvO ← buildO (pkg.buildDir / "c" / "lean_ui_webview.o") (← inputTextFile <| cDir / "lean_ui_webview.c") baseInc cFlags cc
   let wvIpcO ← buildO (pkg.buildDir / "c" / "lean_ui_webview_ipc.o") (← inputTextFile <| cDir / "lean_ui_webview_ipc.c") baseInc cFlags cc
   let wvSpawnO ← buildO (pkg.buildDir / "c" / "lean_ui_webview_spawn.o") (← inputTextFile <| cDir / "lean_ui_webview_spawn.c") baseInc cFlags cc
-  buildStaticLib (pkg.staticLibDir / nameToStaticLib "lean_ui_c") #[wlO, txO, vkO, vkBridgeO, wvO, wvIpcO, wvSpawnO]
+  let cocoaO ← buildO (pkg.buildDir / "c" / "lean_ui_cocoa.o") (← inputTextFile <| cDir / "lean_ui_cocoa.c") baseInc cFlags cc
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "lean_ui_c") #[wlO, txO, vkO, vkBridgeO, wvO, wvIpcO, wvSpawnO, cocoaO]
 
 /-- Reference shell: `--headless-golden(-all)` PNG runner and `--bench`. -/
 lean_exe «orb-desktop-demo» where

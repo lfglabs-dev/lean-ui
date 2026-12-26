@@ -1,4 +1,6 @@
 import Examples.Todo
-/-- `example-todo`: render the todo example's initial and scripted states to PNGs. -/
+import LeanUI.Live
+/-- `example-todo`: render the todo example's initial and scripted states to PNGs,
+or with `--live` run it in a window. -/
 def main (args : List String) : IO UInt32 :=
-  LeanUI.Headless.runExample Examples.Todo.demo args
+  LeanUI.Live.runExample Examples.Todo.app Examples.Todo.demo args

@@ -197,32 +197,49 @@ def findMemoryType (memPropsRaw : ByteArray) (typeBits : UInt32) (requiredProps 
 
 /-- Create a Vulkan 1.3 instance, optional Wayland surface, and logical device.
 Returns `Except.error reason` cleanly (never leaks partial handles) if unavailable. -/
-def createDevice (wlDisplay wlSurface : USize) (needSwapchain allowSoftwareIcd enableValidation : Bool) :
-    IO (Except String VkDeviceCtx) := do
-  let getProc ← try LeanUI.FFI.dlSym "libvulkan.so.1" "vkGetInstanceProcAddr" catch _ => pure 0
+def createDevice (wlDisplay wlSurface : USize) (needSwapchain allowSoftwareIcd enableValidation : Bool)
+    (metalLayer : USize := 0) : IO (Except String VkDeviceCtx) := do
+  -- macOS: the Vulkan loader when installed, else MoltenVK itself (it exports the entry point).
+  -- dyld no longer searches the Homebrew prefixes for bare names, so they are spelled out.
+  let libs := if System.Platform.isOSX then
+      ["libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib", "/opt/homebrew/lib/libvulkan.1.dylib",
+       "libMoltenVK.dylib", "/usr/local/lib/libMoltenVK.dylib", "/opt/homebrew/lib/libMoltenVK.dylib"]
+    else ["libvulkan.so.1"]
+  let mut getProc : USize := 0
+  for lib in libs do
+    if getProc == 0 then
+      getProc ← try LeanUI.FFI.dlSym lib "vkGetInstanceProcAddr" catch _ => pure 0
   if getProc == 0 then
-    return .error "libvulkan.so.1 unavailable"
+    return .error (if System.Platform.isOSX then "no Vulkan loader or MoltenVK (brew install molten-vk)"
+      else "libvulkan.so.1 unavailable")
   let fnCreateInst ← resolveInstProc getProc 0 "vkCreateInstance"
   if fnCreateInst == 0 then
     return .error "vkCreateInstance unavailable"
 
   let mut instExts : Array String := #[]
   if needSwapchain then
-    instExts := #["VK_KHR_surface", "VK_KHR_wayland_surface"]
+    instExts := #["VK_KHR_surface", if metalLayer != 0 then "VK_EXT_metal_surface" else "VK_KHR_wayland_surface"]
   let layers : Array String := if enableValidation then #["VK_LAYER_KHRONOS_validation"] else #[]
 
-  let tryCreateInstance (useLayers : Array String) : IO (Except Int UInt64) :=
+  let tryCreateOnce (useLayers exts : Array String) (flags : UInt32) : IO (Except Int UInt64) :=
     withArena fun a => do
       let appName ← a.cstr "orb-desktop"
       let engName ← a.cstr "LeanUI"
       let appInfo ← a.write (encApplicationInfo appName engName VK_API_VERSION_1_3)
       let layersPtr ← a.cstrArray useLayers
-      let extsPtr ← a.cstrArray instExts
-      let ci ← a.write (encInstanceCreateInfo appInfo useLayers.size.toUInt32 layersPtr instExts.size.toUInt32 extsPtr)
+      let extsPtr ← a.cstrArray exts
+      let ci ← a.write (encInstanceCreateInfo appInfo useLayers.size.toUInt32 layersPtr exts.size.toUInt32 extsPtr flags)
       let outPtr ← a.alloc 8
       let res ← callRes fnCreateInst ci.toUInt64 0 outPtr.toUInt64
       if res != VK_SUCCESS then return .error res
       return .ok (← readU64Ptr outPtr)
+  -- macOS through the loader lists MoltenVK (a portability driver) only with
+  -- `VK_KHR_portability_enumeration`; MoltenVK loaded directly lacks the extension.
+  let tryCreateInstance (useLayers : Array String) : IO (Except Int UInt64) := do
+    if System.Platform.isOSX then
+      if let .ok h ← tryCreateOnce useLayers (instExts.push "VK_KHR_portability_enumeration") 1 then
+        return .ok h
+    tryCreateOnce useLayers instExts 0
 
   let inst ← match ← tryCreateInstance layers with
     | .ok h => pure h
@@ -250,6 +267,7 @@ def createDevice (wlDisplay wlSurface : USize) (needSwapchain allowSoftwareIcd e
   let fnSurfFmts ← rI "vkGetPhysicalDeviceSurfaceFormatsKHR"
   let fnSurfModes ← rI "vkGetPhysicalDeviceSurfacePresentModesKHR"
   let fnCreateWlSurf ← rI "vkCreateWaylandSurfaceKHR"
+  let fnCreateMetalSurf ← if metalLayer != 0 then rI "vkCreateMetalSurfaceEXT" else pure 0
   let fnDestroySurf ← rI "vkDestroySurfaceKHR"
   let fnCreateDev ← rI "vkCreateDevice"
   let fnGetDevProc ← rI "vkGetDeviceProcAddr"
@@ -259,7 +277,22 @@ def createDevice (wlDisplay wlSurface : USize) (needSwapchain allowSoftwareIcd e
     if fnDestroyInst != 0 then callVoid fnDestroyInst inst 0
 
   let surface : UInt64 ←
-    if needSwapchain then
+    if needSwapchain && metalLayer != 0 then
+      if fnCreateMetalSurf == 0 then
+        cleanupInst 0
+        return .error "VK_EXT_metal_surface unavailable"
+      let sRes ← withArena fun a => do
+        let sci ← a.write (encMetalSurfaceCreateInfo metalLayer)
+        let outPtr ← a.alloc 8
+        let r ← callRes fnCreateMetalSurf inst sci.toUInt64 0 outPtr.toUInt64
+        if r != VK_SUCCESS then return Except.error r
+        return Except.ok (← readU64Ptr outPtr)
+      match sRes with
+      | .ok s => pure s
+      | .error r =>
+        cleanupInst 0
+        return .error s!"vkCreateMetalSurfaceEXT failed ({r})"
+    else if needSwapchain then
       if wlDisplay == 0 || wlSurface == 0 || fnCreateWlSurf == 0 then
         cleanupInst 0
         return .error "VK_KHR_wayland_surface unavailable or null Wayland handles"
@@ -305,6 +338,7 @@ def createDevice (wlDisplay wlSurface : USize) (needSwapchain allowSoftwareIcd e
   let mut bestDmabuf : Bool := false
   let mut bestDrmMod : Bool := false
   let mut bestHasDynRender : Bool := false
+  let mut bestPortability : Bool := false
   let mut sawOnlySoftware : Bool := false
 
   for phys in physDevs do
@@ -345,7 +379,7 @@ def createDevice (wlDisplay wlSurface : USize) (needSwapchain allowSoftwareIcd e
           if !needSwapchain then
             return some i.toUInt32
           else
-            let wlOk ← if fnWlSupport != 0 then callRes fnWlSupport phys i.toUInt64 wlDisplay.toUInt64 else pure 1
+            let wlOk ← if fnWlSupport != 0 && metalLayer == 0 then callRes fnWlSupport phys i.toUInt64 wlDisplay.toUInt64 else pure 1
             let supPtr ← a.u32 0
             let sr ← callRes fnSurfSupport phys i.toUInt64 surface supPtr.toUInt64
             let surfOk := sr == VK_SUCCESS && (← readU32Ptr supPtr) != 0
@@ -366,6 +400,7 @@ def createDevice (wlDisplay wlSurface : USize) (needSwapchain allowSoftwareIcd e
         hasExtension exts "VK_EXT_queue_family_foreign"
       bestDrmMod := bestDmabuf && hasExtension exts "VK_EXT_image_drm_format_modifier"
       bestHasDynRender := hasDyn
+      bestPortability := hasExtension exts "VK_KHR_portability_subset"
 
   if bestPhys == 0 then
     cleanupInst surface
@@ -375,6 +410,9 @@ def createDevice (wlDisplay wlSurface : USize) (needSwapchain allowSoftwareIcd e
 
   -- Create logical device
   let mut devExts : Array String := #[]
+  -- Required by the spec whenever a portability implementation (MoltenVK) advertises it.
+  if bestPortability then
+    devExts := devExts.push "VK_KHR_portability_subset"
   if needSwapchain then
     devExts := devExts.push "VK_KHR_swapchain"
     if bestHasIncPresent then

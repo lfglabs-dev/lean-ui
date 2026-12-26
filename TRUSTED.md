@@ -29,15 +29,35 @@ CPU.
 
 ## C11 leaf shims (`c/`)
 
-Seven files, each at most 220 lines, built with `-std=gnu11 -O2 -Wall -Wextra -Werror -fPIC`
+Nine files, each at most 220 lines, built with `-std=gnu11 -O2 -Wall -Wextra -Werror -fPIC`
 (the Vulkan shim also with `-ffp-contract=off`). They hold no protocol, layout or rendering logic:
-Lean builds every request as bytes and decodes every reply. All 54 `@[extern]` bindings are in
+Lean builds every request as bytes and decodes every reply. All 59 `@[extern]` bindings are in
 `lean/LeanUI/FFI.lean` and pinned in `lean/turbo-lean.toml`; `scripts/gen_turbo_lean_ffi.py --check`
 fails when a binding is added without being listed, or when `FFI.lean` holds anything but bindings
 (comment-aware lexing, then an allow-list of whole statements). `FFI.lean` is skipped by the
 `pr-verify` statement gate, so it is also a protected path: any edit needs `tier:spec-or-tcb-delta` review.
-The header `c/lean_ui.h` (165 lines) is the frozen ABI; its only logic is a raw `memfd_create`
-syscall wrapper, needed because Lean's bundled link sysroot has an older libc without the symbol.
+The header `c/lean_ui.h` (192 lines) is the frozen ABI; its only logic is a raw `memfd_create`
+syscall wrapper, needed because Lean's bundled link sysroot has an older libc without the symbol,
+and on other systems an unlinked `mkstemp` file in its place.
+
+### macOS window
+
+`c/lean_ui_cocoa.c`, 216 lines; `c/lean_ui_wayland_stub.c`, 35 lines
+
+- **Does:** Opens an `NSWindow` through the Objective-C runtime from C (`objc_msgSend`, no
+  Objective-C source), copies the raw fields of each `NSEvent` into records that
+  `lean/LeanUI/Cocoa.lean` translates, shows CPU frames as `CGImage` layer contents, and installs
+  the `CAMetalLayer` that `VK_EXT_metal_surface` renders into. A static constructor sets
+  `LEAN_MAIN_USE_THREAD=0` (unless already set) so Lean's `main` runs on the main thread, which
+  AppKit requires. On macOS, `lean_ui_wayland_stub.c` replaces `lean_ui_wayland.c`: every Wayland
+  entry point fails with an IO error, interface descriptors are null handles headless code never
+  uses, and the shared-memory file comes from `lean_ui.h`. Elsewhere `lean_ui_cocoa.c` compiles to
+  error stubs.
+- **Trusted:** AppKit, Core Animation, Core Graphics and the Objective-C runtime; that every
+  `objc_msgSend` cast matches the method's real signature (including `objc_msgSend_stret` for
+  `NSRect` on x86_64); that only the main thread calls the shim.
+- **Not tested:** CI has no macOS runner. Windows, input, resizing and the Metal layer were checked
+  by hand on one Intel Mac (macOS 15, AMD Radeon Pro 5500M). Apple silicon is untested.
 
 ### Wayland and keyboard
 
@@ -56,7 +76,7 @@ syscall wrapper, needed because Lean's bundled link sysroot has an older libc wi
 
 `c/lean_ui_vulkan.c`, 211 lines; `c/lean_ui_vk_bridge.c`, 206 lines
 
-- **Does:** `dlopen`s `libvulkan.so.1`, calls Vulkan entry points through 0 to 8 argument integer
+- **Does:** `dlopen`s `libvulkan.so.1` (on macOS the Vulkan loader, else MoltenVK), calls Vulkan entry points through 0 to 8 argument integer
   trampolines (Lean builds every Vulkan struct as bytes), allocates and copies raw memory, does
   bounds-checked strided staging and readback copies, duplicates and closes file descriptors, and
   reads DMA-BUF images under `DMA_BUF_IOCTL_SYNC`. `lean_ui_vulkan.c` also holds the CPU

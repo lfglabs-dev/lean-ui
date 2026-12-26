@@ -344,8 +344,8 @@ def recreateSwapchain (wsi : VkWsiState) (reqW reqH : Nat) : IO (VkWsiState × E
 
 /-- Initialize a `VkWsiState` on `(wlDisplay, wlSurface)` for `(initW, initH)`. -/
 def createWsi (wlDisplay wlSurface : USize) (initW initH : Nat)
-    (allowSoftwareIcd enableValidation : Bool) : IO (Except String VkWsiState) := do
-  match ← createDevice wlDisplay wlSurface true allowSoftwareIcd enableValidation with
+    (allowSoftwareIcd enableValidation : Bool) (metalLayer : USize := 0) : IO (Except String VkWsiState) := do
+  match ← createDevice wlDisplay wlSurface true allowSoftwareIcd enableValidation metalLayer with
   | .error e => return .error e
   | .ok dev =>
     match ← createFrameSync dev with

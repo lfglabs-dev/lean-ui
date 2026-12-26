@@ -14,6 +14,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 0 /* not on macOS */
+#endif
 
 extern char **environ;
 

@@ -337,9 +337,10 @@ def encApplicationInfo (appNamePtr engineNamePtr : USize) (apiVersion : UInt32 :
     |> (setU32 · 44 apiVersion)
 
 def encInstanceCreateInfo (appInfoPtr : USize) (layerCount : UInt32) (layersPtr : USize)
-    (extCount : UInt32) (extsPtr : USize) : ByteArray :=
+    (extCount : UInt32) (extsPtr : USize) (flags : UInt32 := 0) : ByteArray :=
   zeroBuf 64
     |> (setU32 · 0 VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
+    |> (setU32 · 16 flags)
     |> (setU64 · 24 appInfoPtr.toUInt64)
     |> (setU32 · 32 layerCount)
     |> (setU64 · 40 layersPtr.toUInt64)
@@ -351,6 +352,12 @@ def encWaylandSurfaceCreateInfo (display surface : USize) : ByteArray :=
     |> (setU32 · 0 VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR)
     |> (setU64 · 24 display.toUInt64)
     |> (setU64 · 32 surface.toUInt64)
+
+/-- `VkMetalSurfaceCreateInfoEXT` (`VK_EXT_metal_surface`, macOS) for a `CAMetalLayer*`. -/
+def encMetalSurfaceCreateInfo (layer : USize) : ByteArray :=
+  zeroBuf 32
+    |> (setU32 · 0 1000217000)
+    |> (setU64 · 24 layer.toUInt64)
 
 def encVulkan13Features (sync2 dynRender : Bool) : ByteArray :=
   zeroBuf 80

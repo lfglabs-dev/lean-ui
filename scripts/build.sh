@@ -31,8 +31,15 @@ done
 
 command -v lake >/dev/null 2>&1 || die "lake not found. Run scripts/setup-ubuntu.sh first (installs elan and the pinned Lean toolchain)."
 command -v cc >/dev/null 2>&1 || die "no C compiler (cc). Run scripts/setup-ubuntu.sh first."
+if [ "$(uname -s)" = Darwin ]; then
+  # macOS: headless only (no Wayland); text libraries from Homebrew.
+  pkg-config --exists freetype2 harfbuzz fontconfig 2>/dev/null \
+    || die "missing freetype2 harfbuzz fontconfig. Run: brew install freetype harfbuzz fontconfig pkgconf"
+  export LEANUI_TEXT_CFLAGS="${LEANUI_TEXT_CFLAGS:-$(pkg-config --cflags freetype2 harfbuzz fontconfig)}"
+else
 pkg-config --exists wayland-client xkbcommon freetype2 harfbuzz fontconfig 2>/dev/null \
   || die "missing development headers (wayland-client xkbcommon freetype2 harfbuzz fontconfig). Run scripts/setup-ubuntu.sh first."
+fi
 
 LIBS=(LeanUI LeanUIRuntime LeanUIExamples)
 [ "$SPECS" = 1 ] && LIBS+=(LeanUISpec)

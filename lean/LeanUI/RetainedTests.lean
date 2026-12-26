@@ -46,7 +46,12 @@ def run : IO Unit := do
         let (nextT, out) ← renderOffscreenInstanced (← test.get) w h clear atlas scene false imgs true
         test.set nextT
         let .ok actual := out | throw (IO.userError "retained failed")
-        unless actual == expected && actual.size == w*h*4 do throw (IO.userError s!"mismatch {scale} {i}")
+        unless actual == expected && actual.size == w*h*4 do
+          let n := min actual.size expected.size
+          let diffs := (List.range n).filter fun j => actual.get! j != expected.get! j
+          let maxD := diffs.foldl (fun m j => max m (Int.natAbs ((actual.get! j).toNat - (expected.get! j).toNat : Int))) 0
+          let px := (diffs.map (· / 4)).eraseDups.take 8
+          throw (IO.userError s!"mismatch {scale} {i}: {diffs.length} bytes differ (max {maxD}), pixels {px.map fun p => (p % w, p / w)} of {w}x{h}")
       -- A changing quad outside a layer-scoped blur, an opacity badge and an unchanged image must
       -- match a full render, as must a base-target blur (full viewport) and image removal (`#[]`).
       let side : Rect := ⟨0, 0, px 40, h⟩

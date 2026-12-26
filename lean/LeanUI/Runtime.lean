@@ -3,6 +3,7 @@ import LeanUI.Kernel
 import LeanUI.Scene
 import LeanUI.FFI
 import LeanUI.Wayland
+import LeanUI.Cocoa
 import LeanUI.Text
 import LeanUI.Vulkan
 /-!
@@ -154,6 +155,9 @@ def externalTextOwner : EntityId := 0xFFFF_FFFF_FFFF
 structure RuntimeState (σ : Type) where
   app : σ
   wayland : Wayland.WaylandClient := {}
+  /-- macOS window (`window == 0` elsewhere): `wayland` then stays a headless client that only
+      carries the size and scale, and frames go to `FFI.cocoaPresent`. -/
+  cocoa : Cocoa.CocoaWindow := {}
   vulkan : Vulkan.VulkanContext := {}
   atlas : Text.GlyphAtlasCache := {}
   primaryFont : Text.FontHandle := { fontId := 1, facePtr := 0, pattern := "IBM Plex Sans,Inter,sans-serif" }
@@ -842,13 +846,14 @@ def renderPreparedFrameWithRegions {σ : Type} (rt : RuntimeState σ) (pumpNs : 
   -- Transfer the old surface into the painter; retaining it in `st` forces
   -- a framebuffer-sized copy even for a small in-place repaint.
   st := { st with vulkan := default }
-  if !st.wayland.headless && vk0.backend != .cpuShm then
+  if (!st.wayland.headless || st.cocoa.window != 0) && vk0.backend != .cpuShm then
     let wlRef ← IO.mkRef st.wayland
-    let prePresent : IO Unit := do
+    -- A Cocoa window has no compositor frame callbacks: MoltenVK paces the Metal layer itself.
+    let prePresent : IO Unit := if st.cocoa.window != 0 then pure () else do
       let wlA ← Wayland.syncViewportDestination (← wlRef.get)
       let wlB ← Wayland.requestFrameCallback wlA
       wlRef.set wlB
-    let onAborted : IO Unit := do
+    let onAborted : IO Unit := if st.cocoa.window != 0 then pure () else do
       let wlC ← Wayland.cancelFrameCallback (← wlRef.get)
       wlRef.set wlC
     let (vkGpu, atlasGpu, handledByVk, didPresent) ←
@@ -1051,14 +1056,14 @@ def buildCanaryScene (rt : RuntimeState Unit) :
 initialize runtimeSessionCounter : IO.Ref UInt64 ← IO.mkRef 1
 
 /-- `RuntimeState` for the Wayland session `wl`, with the whole viewport damaged. -/
-def initRuntimeOn {σ : Type} (cfg : RuntimeConfig) (wl : Wayland.WaylandClient) (initialApp : σ) :
-    IO (RuntimeState σ) := do
+def initRuntimeOn {σ : Type} (cfg : RuntimeConfig) (wl : Wayland.WaylandClient) (initialApp : σ)
+    (metalLayer : USize := 0) : IO (RuntimeState σ) := do
   let sid ← runtimeSessionCounter.modifyGet fun n => (n, n + 1)
   let (bw, bh) := wl.deviceBufferSize
-  let useCpuOnly := wl.headless || cfg.headless || cfg.headlessGolden.isSome
+  let useCpuOnly := (wl.headless && metalLayer == 0) || cfg.headless || cfg.headlessGolden.isSome
   let vk ←
     if useCpuOnly then Vulkan.initVulkan bw bh
-    else Vulkan.initVulkanSurface bw bh wl.display wl.window.surface cfg.gpuMode wl.hasLinuxDmabuf
+    else Vulkan.initVulkanSurface bw bh wl.display wl.window.surface cfg.gpuMode wl.hasLinuxDmabuf metalLayer
   let primaryPat := if cfg.headlessGolden.isSome then "Inter" else cfg.fontPattern
   let monoPat := if cfg.headlessGolden.isSome then "DejaVu Sans Mono"
     else "Lilex Nerd Font,Lilex,IBM Plex Mono,DejaVu Sans Mono,monospace"
@@ -1094,6 +1099,19 @@ def initRuntime {σ : Type} (cfg : RuntimeConfig) (initialApp : σ) : IO (Runtim
 /-- Open the application window. Fails when no Wayland compositor can show it. -/
 def openWindowRuntime {σ : Type} (cfg : RuntimeConfig) (appId : String) (initialApp : σ) :
     IO (RuntimeState σ) := do
+  if System.Platform.isOSX then
+    let win ← FFI.cocoaOpen cfg.title cfg.width.toUInt32 cfg.height.toUInt32
+    let (cw, _) := Cocoa.translate { window := win, widthPt := cfg.width, heightPt := cfg.height }
+      (← FFI.cocoaPump win 0) 1
+    let wl ← Wayland.connectOrHeadless true cw.widthPt cw.heightPt cw.scale120
+    -- GPU: Vulkan (MoltenVK) on a CAMetalLayer; on any failure the CPU frames go to a plain layer.
+    let metal ← try FFI.cocoaSetLayer win true catch _ => pure 0
+    let rt ← initRuntimeOn cfg { wl with configured := true } initialApp metal
+    if metal != 0 && rt.vulkan.backend == .cpuShm then
+      discard <| FFI.cocoaSetLayer win false
+    if (← IO.getEnv "LEANUI_LOG_BACKEND").isSome then
+      IO.eprintln s!"lean-ui: backend {repr rt.vulkan.backend} device {rt.vulkan.icdName} {rt.vulkan.fallbackReason.getD ""}"
+    return { rt with cocoa := cw }
   let wl ← Wayland.openWindow cfg.title appId cfg.width cfg.height cfg.scale120
   initRuntimeOn cfg wl initialApp
 
@@ -1162,6 +1180,45 @@ private def initCpuClock : IO (IO (Option Nat)) := do
     let us ← FFI.call fn args
     return if us.toInt64 < 0 then none else some us.toNat
 
+/-- macOS counterpart of `runWindow`: pump AppKit events (blocking only when nothing is due),
+apply them, poll the app, render on the CPU and show the frame in the window. -/
+def runWindowCocoa {σ : Type} (rt0 : RuntimeState σ)
+    (onEvent : RuntimeState σ → σ → Event → σ × Damage)
+    (view : RuntimeState σ → IO (FrameView × List ScrollRegion))
+    (pollFrame : RuntimeState σ → IO (σ × Damage)) (hasProducer : σ → Bool)
+    (focusChange : σ → σ → Event → Option Nat) (workPending : σ → Bool)
+    (animationVisible : RuntimeState σ → Bool) (focusTraps : σ → List (List EntityId))
+    (imeSessionKey : σ → String) (clearPreedit : σ → σ × Bool) (images : σ → ImageStore)
+    (takeWindowMove : σ → Option σ) (animationPeriodMs : RuntimeState σ → Nat) :
+    IO (RuntimeState σ) := do
+  let mut rt := rt0
+  while rt.running do
+    let timeout : UInt32 :=
+      if needsRedraw rt.damage || workPending rt.app then 0
+      else if animationVisible rt then (max 1 (animationPeriodMs rt)).toUInt32
+      else if hasProducer rt.app then 16
+      else 0xffffffff
+    let (cw, runs) := Cocoa.translate rt.cocoa (← FFI.cocoaPump rt.cocoa.window timeout) rt.wayland.axisSource
+    rt := applyEventRuns { rt with cocoa := cw } (coalesceEventRuns runs)
+      onEvent focusChange focusTraps imeSessionKey clearPreedit
+    if let some last := runs.back? then
+      rt := { rt with wayland := { rt.wayland with axisSource := last.source } }
+    let before := rt.app
+    let (app, damage) ← pollFrame rt
+    let app := (takeWindowMove app).getD app
+    rt := ({ rt with app }).applyFocusTraps (focusTraps app)
+    if let some rect := damage then rt := rt.markDirty rect
+    if let some target := focusChange before app (.time 0) then
+      rt := { rt.requestFocus target rt.viewportDeviceRect with pendingFocusTarget := some target }
+    rt := { rt with vulkan := { rt.vulkan with images := images rt.app } }
+    let rendered := rt.framesRendered
+    rt ← renderPreparedFrameWithRegions rt 0 onEvent view clearPreedit (some images)
+    let (bw, bh) := rt.wayland.deviceBufferSize
+    if rt.framesRendered != rendered && rt.vulkan.backend == .cpuShm && rt.vulkan.framebuffer.size == bw * bh * 4 then
+      FFI.cocoaPresent rt.cocoa.window rt.vulkan.framebuffer bw.toUInt32 bh.toUInt32
+      rt := { rt with presentCount := rt.presentCount + 1 }
+  return rt
+
 /-- Run the window until it is closed: render and present when there is damage, otherwise
 block on the compositor. Nothing is drawn before the first `xdg_surface.configure`. -/
 def runWindow {σ : Type} (rt0 : RuntimeState σ)
@@ -1180,7 +1237,11 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
     (externalTextFocus : σ → Option Rect := fun _ => none)
     (takeWindowMove : σ → Option σ := fun _ => none)
     (animationPeriodMs : RuntimeState σ → Nat := fun _ => 16) :
-    IO (RuntimeState σ) := withWindowWait rt0 wakeFd (extraFd := extraFd) fun timedWait => do
+    IO (RuntimeState σ) :=
+  if rt0.cocoa.window != 0 then
+    runWindowCocoa rt0 onEvent view pollFrame hasProducer focusChange workPending animationVisible
+      focusTraps imeSessionKey clearPreedit images takeWindowMove animationPeriodMs
+  else withWindowWait rt0 wakeFd (extraFd := extraFd) fun timedWait => do
   let log ← FrameStats.openLog initCpuClock
   let probe := log.map (·.sample)
   let mut rt := { rt0 with frameStats := probe }
@@ -1311,6 +1372,7 @@ def shutdownRuntime {σ : Type} (rt : RuntimeState σ) : IO Unit := do
   Text.closeFont rt.mediumFont
   Text.closeFont rt.semiboldFont
   Vulkan.shutdownVulkan rt.vulkan
+  if rt.cocoa.window != 0 then FFI.cocoaClose rt.cocoa.window
   Wayland.closeWindow rt.wayland
 
 /-- Run the canonical Orb Desktop runtime or `--headless-golden <output.png>` verification pass. -/

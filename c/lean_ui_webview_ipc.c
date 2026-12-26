@@ -11,6 +11,12 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifndef MSG_NOSIGNAL /* not on macOS */
+#define MSG_NOSIGNAL 0
+#endif
+#ifndef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC 0
+#endif
 
 int lean_ui_wvh_send(LeanUiWvHost *h, uint32_t type, const void *a, size_t alen, const void *b, size_t blen) {
     OrbWvHeader hd = {type, (uint32_t)(alen + blen)};

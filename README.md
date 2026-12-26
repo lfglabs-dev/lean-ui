@@ -5,7 +5,7 @@
 <h1 align="center">lean-ui</h1>
 
 <p align="center">
-  <strong>Experimental GPU-accelerated desktop UI framework written in Lean 4 (Wayland, Vulkan 1.3, HarfBuzz/FreeType).</strong>
+  <strong>Experimental GPU-accelerated desktop UI framework written in Lean 4 (Wayland or Cocoa, Vulkan 1.3, HarfBuzz/FreeType).</strong>
 </p>
 
 <p align="center">
@@ -71,6 +71,28 @@ same toolchain (see [Nix](#nix)).
 
 If a render shows boxes but no text, no font was found: install `fonts-dejavu-core` and
 `fonts-ibm-plex` (the setup script does).
+
+## macOS
+
+Tested on macOS 15 (Intel, AMD Radeon Pro 5500M). The same code builds and runs natively: windows
+are Cocoa (`c/lean_ui_cocoa.c`), the GPU path is Vulkan through MoltenVK on a `CAMetalLayer`, and
+everything falls back to the CPU rasteriser when Vulkan is missing.
+
+```bash
+curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+brew install freetype harfbuzz fontconfig pkgconf molten-vk   # molten-vk is optional (GPU)
+brew install --cask font-ibm-plex-sans font-ibm-plex-mono font-dejavu font-lilex
+xcode-select --install            # the Command Line Tools SDK, linked by the lakefile
+scripts/build.sh
+lean/.lake/build/bin/example-counter --live                     # a window; also todo, dashboard
+lean/.lake/build/bin/orb-desktop-demo --live
+```
+
+`LEANUI_LOG_BACKEND=1` prints the backend and GPU a window picked. Not yet on macOS: IME
+(`NSTextInputClient`), the clipboard, cursor shapes and the web view. Command is reported as the
+Ctrl modifier bit and Control as Super, so Ctrl shortcuts are Command shortcuts; Command-Q and
+Command-W close the window. Install elan with its script: Homebrew's `elan-init` builds LLVM from
+source on Intel.
 
 ## Examples
 
@@ -230,11 +252,12 @@ repository's CI.
   through a real compositor are checked by hand; an attempt to script them in headless `sway` with
   lavapipe and `grim` was inconclusive. The event reducers themselves are pure and are exercised by
   `--events` replay and by the specs.
-- **Wayland and Linux only.** There is no X11, macOS or Windows backend.
+- **Wayland on Linux, Cocoa on macOS.** There is no X11 or Windows backend; see [macOS](#macos)
+  for what the Cocoa backend lacks.
 - **Fonts.** The intended look uses IBM Plex Sans, Lilex and Michelangelus. Without them, Fontconfig
   falls back (to DejaVu on a stock Ubuntu install) and metrics differ.
-- **The examples are headless.** They render and replay input without opening a window. A live window
-  is `Runtime.runWindow`, as used by `orb-desktop-demo`.
+- **The examples render headless by default.** They render and replay input without opening a
+  window; `--live` runs the same app in a window (`LeanUI.Live.runApp`, over `Runtime.runWindow`).
 
 ## Use cases
 
